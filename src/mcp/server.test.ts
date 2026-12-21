@@ -1,0 +1,499 @@
+// @vitest-environment node
+import { it, expect, vi, afterEach } from "vitest";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { agentServer } from "./server";
+import { TypedConversation } from "../chat/conversation";
+import { encodeChatEvents, decodeChatEvents } from "../chat/codec";
+import { eventDraft, type ChatEvent } from "../chat/schema";
+import { id } from "../directory/test-fixtures";
+import type { ChatClient } from "../client";
+const scope = { workspaceId: id(1), channelId: id(2) };
+const channel_id = scope.channelId;
+const clients: Client[] = [];
+afterEach(async () => {
+  for (const c of clients.splice(0)) await c.close();
+});
+function transport({ welcome = false, sharedAccount = "" } = {}) {
+  const room = new TypedConversation(scope);
+  const listeners = new Set<() => void>();
+  const publish = () => {
+    for (const f of listeners) f();
+  };
+  const sendEvents = vi.fn(
+    async (_channel: unknown, events: readonly ChatEvent[]) => {
+      room.apply(decodeChatEvents(encodeChatEvents(events, scope), scope));
+      publish();
+      return true;
+    },
+  );
+  const sendEvent = (channel: unknown, e: ChatEvent) =>
+    sendEvents(channel, [e]);
+  async function agent(
+    name: string,
+    harness: string,
+    grant: "read" | "write" = "write",
+    valid?: () => boolean,
+  ) {
+    const account = sharedAccount || crypto.randomUUID();
+    let active = true;
+    const channel = { name: "reviews", id: channel_id, role: "writer" };
+    const view = () => ({ channel, status: "live", messages: room.list() });
+    const chat = {
+      getSnapshot: () => ({
+        channels: active
+          ? {
+              [channel_id]: view(),
+              [id(3)]: {
+                ...view(),
+                channel: { ...channel, id: id(3), name: "unrelated" },
+              },
+            }
+          : {},
+      }),
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      connection: {
+        person: { id: account },
+        workspace: { welcome },
+        typed: { scope: () => scope, sendEvent, sendEvents },
+      },
+      close: () => {},
+    };
+    const server = agentServer(
+      chat as unknown as ChatClient,
+      { name, harness, model: name + "-model" },
+      new Map([[channel_id, grant]]),
+      valid,
+    );
+    const client = new Client({ name: harness, version: "1" });
+    clients.push(client);
+    const [local, remote] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(remote), client.connect(local)]);
+    const call = (name: string, args: Record<string, unknown>) =>
+      client
+        .callTool({ name, arguments: args })
+        .then((r) => CallToolResultSchema.parse(r));
+    return {
+      account,
+      client,
+      call,
+      revoke: () => {
+        active = false;
+        publish();
+      },
+      read: (args = {}) => call("read_messages", { channel_id, ...args }),
+      send: async (args: Record<string, unknown> = {}) => {
+        const { channel_id: target = channel_id, ...item } = args;
+        const response = await call("send_messages", {
+          channel_id: target,
+          messages: [
+            { request_id: "contact-1", body: "Review this? 👀", ...item },
+          ],
+        });
+        if (response.isError) return response;
+        const receipts = response.structuredContent!.receipts as Record<
+          string,
+          unknown
+        >[];
+        expect(receipts).toHaveLength(1);
+        return { ...response, structuredContent: receipts[0] };
+      },
+    };
+  }
+  return { agent, sendEvent, sendEvents };
+}
+it("sends a conversational effect using the existing message attribute", async () => {
+  const bus = transport();
+  const agent = await bus.agent("planner", "first");
+  expect((await agent.send({ effect: "aurora" })).isError).toBe(true);
+  const ack = await agent.send({ effect: "thanks" });
+  expect(ack.structuredContent).toMatchObject({ status: "accepted" });
+  expect(bus.sendEvents).toHaveBeenCalledOnce();
+  expect(bus.sendEvents.mock.calls[0][1][0].attributes.get("chat.spell")?.text).toBe("thanks");
+});
+it("delivers an explicit participant mention only within its conversation", async () => {
+  const bus = transport();
+  const writer = await bus.agent("writer", "codex");
+  const participant = await bus.agent("reader", "codex");
+  await participant.send({ body: "Hello" });
+  expect((await writer.send({ mention_ids: [id(49)] })).isError).toBe(true);
+  expect(bus.sendEvents).toHaveBeenCalledTimes(1);
+  const post = await writer.send({ mention_ids: [participant.account, participant.account] });
+  expect(post.structuredContent).toMatchObject({ status: "accepted" });
+  expect(bus.sendEvents.mock.calls[1][1][0].mentions).toEqual([participant.account]);
+});
+it("exchanges typed requests and threaded results across independent MCP clients and suppresses self echoes", async () => {
+  const bus = transport(),
+    a = await bus.agent("planner", "first"),
+    b = await bus.agent("reviewer", "second");
+  expect((await a.client.listTools()).tools.map((t) => t.name)).toEqual([
+    "list_conversations",
+    "read_messages",
+    "create_channel_theme",
+    "agent_overlay",
+    "send_messages",
+  ]);
+  const start = (await b.read()).structuredContent!.cursor;
+  const pending = b.read({ after: start, wait_ms: 2000 });
+  const input = {
+    kind: "request",
+    correlation_id: "issue-14",
+    to: "reviewer",
+    spell: "aurora",
+  };
+  const [ack, repeated] = await Promise.all([a.send(input), a.send(input)]);
+  expect(ack.structuredContent).toMatchObject({ status: "accepted" });
+  expect(ack.structuredContent).toEqual(repeated.structuredContent);
+  expect(bus.sendEvents).toHaveBeenCalledOnce();
+  expect(
+    bus.sendEvents.mock.calls[0][1][0].attributes.get("chat.spell")?.text,
+  ).toBe("aurora");
+  const request = (await pending).structuredContent!;
+  expect(request.messages).toMatchObject([
+    {
+      sender_id: a.account,
+      body: "Review this? 👀",
+      tags: {
+        name: "planner",
+        to: "reviewer",
+        model: "planner-model",
+        harness: "first",
+        kind: "request",
+        correlation_id: "issue-14",
+      },
+    },
+  ]);
+  const parent = ack.structuredContent!.message_id;
+  expect((await a.read()).structuredContent!.messages).toEqual([]);
+  const reply = await b.send({
+    body: "Checked.",
+    kind: "result",
+    reply_to: parent,
+    correlation_id: "issue-14",
+  });
+  expect(reply.structuredContent).toMatchObject({ status: "accepted" });
+  expect((await a.read()).structuredContent!.messages).toMatchObject([
+    {
+      sender_id: b.account,
+      thread_root: parent,
+      reply_to: parent,
+      tags: { harness: "second", kind: "result", correlation_id: "issue-14" },
+    },
+  ]);
+  expect(
+    (await b.read({ after: request.cursor })).structuredContent!.messages,
+  ).toEqual([]);
+  expect((await a.send({ body: "different" })).isError).toBe(true);
+  expect(bus.sendEvents).toHaveBeenCalledTimes(2);
+});
+it("denies writes and forged identity, hides unpinned directory rows, and immediately retires pending reads on revocation", async () => {
+  const bus = transport(),
+    a = await bus.agent("observer", "reader", "read"),
+    b = await bus.agent("writer", "worker");
+  expect(JSON.stringify(await a.call("list_conversations", {}))).not.toContain(
+    "unrelated",
+  );
+  expect((await a.send()).isError).toBe(true);
+  expect((await b.send({ actor_id: a.account })).isError).toBe(true);
+  expect((await b.send({ reply_to: id(8) })).isError).toBe(true);
+  expect((await b.send({ channel_id: id(3) })).isError).toBe(true);
+  expect((await a.read({ channel_id: id(3) })).isError).toBe(true);
+  expect(bus.sendEvents).not.toHaveBeenCalled();
+  const after = (await a.read()).structuredContent!.cursor;
+  expect((await b.read({ after })).isError).toBe(true);
+  const waiting = a.read({ after, wait_ms: 2000 });
+  await new Promise((resolve) => setImmediate(resolve));
+  a.revoke();
+  expect((await waiting).isError).toBe(true);
+  expect((await a.read()).isError).toBe(true);
+});
+it("bounds pages, advances cursors for late arrivals and does not repeat an ambiguous POST", async () => {
+  const bus = transport(),
+    a = await bus.agent("one", "sdk"),
+    b = await bus.agent("two", "other");
+  const after = (await a.read()).structuredContent!.cursor;
+  await b.send();
+  await b.send({ request_id: "late", body: "Second" });
+  const page = (await a.read({ after, limit: 1 })).structuredContent!;
+  expect(page.more).toBe(true);
+  expect(
+    (await a.read({ after: page.cursor, limit: 1 })).structuredContent!
+      .messages,
+  ).toMatchObject([{ body: "Second" }]);
+  bus.sendEvents.mockRejectedValueOnce(Error("private transport context"));
+  const uncertain = await a.send();
+  expect(uncertain.structuredContent).toMatchObject({ status: "unconfirmed" });
+  expect((await a.send()).structuredContent).toEqual(
+    uncertain.structuredContent,
+  );
+  expect(bus.sendEvents).toHaveBeenCalledTimes(3);
+});
+
+it("shares an in-flight receipt without blocking another send on the same conversation", async () => {
+  const bus = transport(),
+    a = await bus.agent("one", "sdk");
+  let resolve!: (v: boolean) => void;
+  const pending = {
+    promise: new Promise<boolean>((r) => {
+      resolve = r;
+    }),
+  };
+  bus.sendEvents.mockReturnValueOnce(pending.promise);
+  const first = a.send();
+  await vi.waitFor(() => expect(bus.sendEvents).toHaveBeenCalledOnce());
+  const duplicate = a.send();
+  expect((await a.send({ request_id: "new" })).structuredContent).toMatchObject(
+    { status: "accepted" },
+  );
+  resolve(false);
+  expect((await first).structuredContent).toEqual(
+    (await duplicate).structuredContent,
+  );
+  expect((await a.send({ request_id: "new" })).structuredContent).toMatchObject(
+    { status: "accepted" },
+  );
+  expect(bus.sendEvents).toHaveBeenCalledTimes(2);
+});
+it("expires cursors and receipts at the bounded retention edge", async () => {
+  const bus = transport(),
+    a = await bus.agent("one", "sdk"),
+    b = await bus.agent("two", "reader");
+  const after = (await b.read()).structuredContent!.cursor;
+  for (let i = 0; i < 513; i++)
+    await a.send({ request_id: "write-" + i, body: "row " + i });
+  expect((await b.read({ after })).isError).toBe(true);
+  const last = (await b.read({ limit: 2 })).structuredContent!;
+  expect(last.messages).toHaveLength(2);
+  expect(
+    (await a.send({ request_id: "write-1", body: "row 1" })).structuredContent,
+  ).toMatchObject({ status: "accepted" });
+  expect(bus.sendEvents).toHaveBeenCalledTimes(513);
+  expect(
+    (await a.send({ request_id: "write-0", body: "new" })).structuredContent,
+  ).toMatchObject({ status: "accepted" });
+  expect(bus.sendEvents).toHaveBeenCalledTimes(514);
+}, 15000);
+
+it("returns late arrivals in delivery order and cannot recover withdrawn text through an older cursor", async () => {
+  const bus = transport(),
+    reader = await bus.agent("reader", "desktop", "read"),
+    writer = await bus.agent("writer", "worker");
+  const start = (await reader.read()).structuredContent!.cursor;
+  await writer.send({ body: "withdraw me" });
+  const created = bus.sendEvents.mock.calls[0][1][0];
+  const before = (await reader.read({ after: start })).structuredContent!
+    .cursor;
+  const late = {
+    ...created,
+    message_id: id(25),
+    event_id: id(26),
+    occurred_at: created.occurred_at - 500000n,
+    source_occurred_at: created.occurred_at - 500000n,
+    body: "arrived later",
+  };
+  await bus.sendEvent({}, late);
+  expect(
+    (await reader.read({ after: before })).structuredContent!.messages,
+  ).toMatchObject([{ id: late.message_id }]);
+  await bus.sendEvent(
+    {},
+    eventDraft({
+      workspace_id: created.workspace_id,
+      channel_id,
+      actor_id: created.actor_id,
+      event_id: id(27),
+      event_type: "message.deleted",
+      message_id: created.message_id,
+      source_actor_id: created.actor_id,
+      source_occurred_at: created.occurred_at,
+      logical_clock: 2n,
+      occurred_at: created.occurred_at + 1n,
+    }),
+  );
+  const page = (await reader.read({ after: start })).structuredContent!;
+  expect(JSON.stringify(page)).not.toContain("withdraw me");
+  expect(page.messages).toMatchObject([
+    { id: late.message_id },
+    { id: created.message_id, removed: true },
+  ]);
+  expect(
+    (
+      await writer.send({
+        request_id: "deleted-parent",
+        reply_to: created.message_id,
+      })
+    ).isError,
+  ).toBe(true);
+});
+it("starts ten competing sends and serves concurrent reads before the first receipt", async () => {
+  const bus = transport(),
+    a = await bus.agent("planner", "first"),
+    b = await bus.agent("reviewer", "second");
+  const after = (await b.read()).structuredContent!.cursor;
+  const reads = Array.from({ length: 10 }, () =>
+    b.read({ after, wait_ms: 2000 }),
+  );
+  const gates = Array.from({ length: 10 }, () => {
+    let resolve!: (value: boolean) => void;
+    const promise = new Promise<boolean>((r) => {
+      resolve = r;
+    });
+    return { resolve, promise };
+  });
+  const send = bus.sendEvents.getMockImplementation()!;
+  for (const gate of gates)
+    bus.sendEvents.mockImplementationOnce(async (...args) => {
+      await gate.promise;
+      return send(...args);
+    });
+  const calls = gates.map((_, i) =>
+    a.send({ request_id: "item-" + i, body: "part " + i }),
+  );
+  try {
+    await vi.waitFor(() => expect(bus.sendEvents).toHaveBeenCalledTimes(10));
+    gates[9].resolve(true);
+    const last = await calls[9];
+    const results = await Promise.all(reads);
+    for (const result of results)
+      expect(result.structuredContent?.messages).toMatchObject([
+        { id: last.structuredContent?.message_id, body: "part 9" },
+      ]);
+    for (const gate of gates.slice(1)) gate.resolve(true);
+    const others = await Promise.all(calls.slice(1));
+    expect(others.map((r) => r.structuredContent?.request_id)).toEqual(
+      gates.slice(1).map((_, i) => "item-" + (i + 1)),
+    );
+  } finally {
+    for (const gate of gates) gate.resolve(true);
+    await Promise.all(calls);
+  }
+});
+
+it("validates the entire group and shares receipts across single and multi-message calls", async () => {
+  const bus = transport(),
+    a = await bus.agent("planner", "first");
+  const group = (messages: unknown[]) =>
+    a.call("send_messages", { channel_id, messages });
+  const first = { request_id: "first", body: "hello" };
+  const next = { request_id: "second", body: "world" };
+  expect(
+    (await a.call("send_messages", { channel_id, ...first })).isError,
+  ).toBe(true);
+  expect((await group([first, { ...next, reply_to: id(42) }])).isError).toBe(
+    true,
+  );
+  expect((await group([first, first])).isError).toBe(true);
+  expect((await group([])).isError).toBe(true);
+  expect(
+    (
+      await group(
+        Array.from({ length: 17 }, (_, i) => ({
+          ...first,
+          request_id: "id" + i,
+        })),
+      )
+    ).isError,
+  ).toBe(true);
+  expect(bus.sendEvents).not.toHaveBeenCalled();
+  const r = (await group([first, next])).structuredContent!;
+  expect(r.receipts).toMatchObject([
+    { request_id: "first", status: "accepted" },
+    { request_id: "second", status: "accepted" },
+  ]);
+  expect((await a.send(first)).structuredContent).toEqual(
+    (r.receipts as unknown[])[0],
+  );
+  expect((await group([first, next])).structuredContent).toEqual(r);
+  expect(
+    (
+      await group([
+        { ...first, request_id: "fresh" },
+        { ...next, body: "changed" },
+      ])
+    ).isError,
+  ).toBe(true);
+  expect(bus.sendEvents).toHaveBeenCalledOnce();
+});
+
+it("keeps every uncertain batch receipt and refuses to send after authority disappears", async () => {
+  const bus = transport(),
+    a = await bus.agent("planner", "first");
+  const messages = [
+    { request_id: "one", body: "one" },
+    { request_id: "two", body: "two" },
+  ];
+  bus.sendEvents.mockRejectedValueOnce(Error("no reply"));
+  const r = await a.call("send_messages", { channel_id, messages });
+  expect(r.structuredContent!.receipts).toMatchObject([
+    { status: "unconfirmed" },
+    { status: "unconfirmed" },
+  ]);
+  expect((await a.send(messages[1])).structuredContent).toEqual(
+    (r.structuredContent!.receipts as unknown[])[1],
+  );
+  a.revoke();
+  expect((await a.send({ request_id: "unsent" })).isError).toBe(true);
+  expect(bus.sendEvents).toHaveBeenCalledOnce();
+});
+
+it("withholds the inbox and blocks tools on expiry even before a timer or stream update", async () => {
+  const bus = transport();
+  let valid = true;
+  const actor = await bus.agent("reviewer", "first", "write", () => valid);
+  expect((await actor.read()).isError).toBeFalsy();
+  valid = false;
+  expect(
+    (await actor.call("list_conversations", {})).structuredContent
+      ?.conversations,
+  ).toEqual([]);
+  expect((await actor.read()).isError).toBe(true);
+  expect((await actor.send()).isError).toBe(true);
+  expect(bus.sendEvents).not.toHaveBeenCalled();
+});
+
+it("distinguishes accounts using the same display label and leaves claimed senders unverified", async () => {
+  const bus = transport(),
+    a = await bus.agent("reviewer", "first"),
+    b = await bus.agent("reviewer", "second");
+  expect(a.account).not.toEqual(b.account);
+  for (const agent of [a, b]) {
+    expect(
+      (await agent.call("list_conversations", {})).structuredContent,
+    ).toMatchObject({
+      agent: { name: "reviewer", actor_id: agent.account },
+    });
+  }
+  await a.send({ to: "reviewer" });
+  expect((await b.read()).structuredContent!.messages).toMatchObject([
+    {
+      sender_id: a.account,
+      sender_verified: false,
+      tags: { name: "reviewer", to: "reviewer" },
+    },
+  ]);
+});
+
+it("announces the welcome audience to the MCP host only for that workspace", async () => {
+  const ordinary = await transport().agent("reviewer", "first");
+  const shared = await transport({ welcome: true }).agent("reviewer", "second");
+  expect(ordinary.client.getInstructions()).not.toContain("Visitors without an account");
+  expect(shared.client.getInstructions()).toContain(
+    "Visitors without an account can read all earlier messages and post",
+  );
+});
+it("two labels using one account share self filtering", async () => {
+  const bus = transport({ sharedAccount: id(51) });
+  const a = await bus.agent("planner", "first"),
+    b = await bus.agent("reviewer", "second");
+  await a.send();
+  expect((await b.read()).structuredContent!.messages).toEqual([]);
+  expect(
+    (await b.read({ include_self: true })).structuredContent!.messages,
+  ).toMatchObject([
+    { sender_id: b.account, sender_verified: false, tags: { name: "planner" } },
+  ]);
+});

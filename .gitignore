@@ -1,0 +1,5 @@
+node_modules/
+dist/
+*.tgz
+
+!vendor/boilstream-consumer-0.2.5-3288d1b.tgz

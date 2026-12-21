@@ -1,0 +1,9 @@
+{
+  "account": "https://app.boilstream.com",
+  "assets": "https://hel1.your-objectstorage.com",
+  "owners": [
+    "https://boilstream-0.app.boilstream.com:8446",
+    "https://boilstream-1.app.boilstream.com:8446",
+    "https://boilstream-2.app.boilstream.com:8446"
+  ]
+}

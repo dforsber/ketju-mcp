@@ -1,0 +1,61 @@
+// Fixed drawing vocabulary. Never insert user-controlled SVG, URLs or fonts.
+export const motifs = {
+  arcade:
+    "M16 74Q23 30 47 47H73Q97 30 104 74L110 98Q108 120 89 108L74 91H46L31 108Q12 120 10 98Z M28 67H48M38 57V77M79 69h1M90 59h1M60 44V29H79V17",
+  orbit:
+    "M90 63a31 31 0 1 1-62 0a31 31 0 1 1 62 0M28 64Q-22 115 68 75T89 49M76 17h12M82 11v12M16 30h6M19 27v6M92 93h10M97 88v10",
+  quest:
+    "M20 97L83 17L103 12L102 34L36 100M12 74L48 109M18 96L10 106L16 112L27 102M88 28L44 83M32 17L36 29L48 33L36 37L32 49L28 37L16 33L28 29Z",
+  pixel:
+    "M17 37H29V25H41V37H79V25H91V37H103V49H114V84H102V66H91V90H77V79H43V90H29V66H18V84H6V49H17ZM38 52h7v7h-7ZM75 52h7v7h-7ZM32 101H18M88 101H102",
+  race: "M15 97L46 17M105 97L74 17M60 22V31M60 41V56M60 71V96M8 80H111M14 68H106M22 68V80M35 68V80M48 68V80M72 68V80M85 68V80M98 68V80",
+  cabin:
+    "M9 65L60 17L111 65M22 56V102H98V56M48 102V75H72V102M79 34V21H90V45M34 59H46M40 53V65M13 109H107",
+  brew: "M18 53H88V74Q88 100 53 100T18 74ZM88 61Q117 55 107 77Q102 86 87 86M10 105H101M36 40C49 25 21 24 36 11M56 40C69 25 41 24 56 11M76 40C89 25 61 24 76 11",
+  grove:
+    "M60 110V36M60 67Q12 74 13 24Q52 21 60 67M60 87Q61 39 107 44Q108 88 60 87M60 66L30 41M60 87L90 59M60 36Q47 15 68 8Q79 28 60 36",
+  paws: "M33 77Q60 33 87 77Q110 111 75 102Q60 96 45 102Q10 111 33 77ZM29 59a9 13 -25 1 1-10-24a9 13 -25 1 1 10 24M53 36a9 14 0 1 1-8-24a9 14 0 1 1 8 24M82 34a9 14 0 1 1-8-24a9 14 0 1 1 8 24M107 53a9 13 25 1 1-16-9a9 13 25 1 1 16 9",
+  lake: "M6 79L32 38L58 79L83 26L114 79ZM45 29a10 10 0 1 1 20 0a10 10 0 1 1-20 0M14 89Q24 82 34 89T54 89T74 89T94 89T114 89M27 102H48M65 102H87",
+  library:
+    "M60 38Q39 20 9 25V91Q36 85 60 101Q84 85 111 91V25Q81 20 60 38V101M21 43L46 49M21 58L46 64M74 49L99 43M74 64L99 58",
+  atom: "M60 53a7 7 0 1 0 .1 0M60 9a19 51 0 1 1-.1 0M16 34a19 51 120 1 1-.1 .1M104 34a19 51 60 1 0 .1 .1",
+  sketch:
+    "M22 100L30 72L88 14Q96 6 108 25L47 91ZM30 72L47 91M76 27L94 44M39 81L83 36M14 107H99",
+  music:
+    "M45 87a16 12 -20 1 1-1-3L44 32L99 17V75a16 12 -20 1 1-1-3M44 48L99 33M13 33H29M21 25V41",
+  lab: "M42 13H78M49 13V49L15 96Q12 107 28 107H92Q108 107 105 96L71 49V13M34 70Q48 62 60 70T86 70M48 85H49M66 94H67M85 38H86M95 25H96",
+  studio:
+    "M11 24H109V90H11ZM60 90V104M38 104H82M23 39H50V75H23ZM62 39H96M62 52H87M62 65H78",
+  launch:
+    "M36 65Q52 14 106 14Q106 68 55 84ZM41 53L20 58L8 78L36 73M67 79L62 100L42 112L47 84M83 43a8 8 0 1 1-16 0a8 8 0 1 1 16 0M29 86L15 100M36 94L27 103",
+  plans: "M12 28H108V105H12ZM12 48H108M36 15V37M84 15V37M38 76L51 89L82 58",
+  build:
+    "M60 9L105 35V86L60 112L15 86V35ZM15 35L60 61L105 35M60 61V112M38 22L83 48V74M38 48L83 22",
+  signal:
+    "M15 99H108M15 16V99M31 80V70M53 80V54M75 80V62M97 80V32M26 51L53 30L71 41L102 11M80 11H102V33",
+};
+export type Recipe = {
+  motif: keyof typeof motifs;
+  color: string;
+  overlay: "grid" | "stars" | "waves" | "dots";
+  opacity: number;
+};
+export function artwork(recipe: Recipe) {
+  const { motif, color, overlay, opacity } = recipe;
+  if (
+    !Object.hasOwn(motifs, motif) ||
+    !/^#[0-9a-f]{6}$/i.test(color) ||
+    !Number.isInteger(opacity) ||
+    opacity < 4 ||
+    opacity > 35
+  )
+    throw Error("Invalid theme");
+  const pattern = {
+    grid: "M0 32V0H32",
+    stars: "M6 10h6M9 7v6M24 24h2M25 23v2",
+    waves: "M0 16Q8 8 16 16T32 16",
+    dots: "M8 8h1M24 24h1",
+  };
+  if (!Object.hasOwn(pattern, overlay)) throw Error("Invalid overlay");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="220" viewBox="0 0 360 220" fill="none" stroke="${color}" stroke-linecap="round" stroke-linejoin="round"><defs><pattern id="texture" width="32" height="32" patternUnits="userSpaceOnUse"><path d="${pattern[overlay]}" stroke-width="${overlay === "dots" ? 2 : 1}"/></pattern></defs><g opacity="${opacity / 100}"><rect width="360" height="220" fill="url(#texture)" stroke="none" opacity=".58"/><g transform="translate(192 35) rotate(-12 76 76) scale(1.3)"><circle cx="60" cy="60" r="72" stroke-dasharray="2 6"/><path d="${motifs[motif]}" stroke-width="4"/></g></g></svg>`;
+}

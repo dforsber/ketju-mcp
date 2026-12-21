@@ -1,0 +1,254 @@
+import { imageInput, uploadImage } from "./image-upload";
+import { richFields, richBody, existingImage } from "./rich-message";
+import type { Message } from "../model";
+import type { Conversations } from "./conversations";
+import { SessionFailure } from "./session-cache";
+import { attachSpell } from "../chat/spells";
+import { effectFields } from "./message-effect";
+import { randomUUID } from "node:crypto";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { agentLabel } from "../chat/agent";
+import { encodeChatEvents } from "../chat/codec";
+import { eventDraft, type AttributeValue } from "../chat/schema";
+import type { ReadGrant } from "./delegated";
+import { Outbox } from "./outbox";
+
+const input = z.strictObject({
+  request_id: z.string().regex(agentLabel),
+  ...effectFields,
+  ...richFields,
+  body: z
+    .string()
+    .min(1)
+    .max(8192)
+    .refine((v) => !!v.trim() && !/[\uD800-\uDFFF]/u.test(v)),
+});
+
+type Slot = {
+  upload?: (
+    input: z.infer<typeof imageInput>,
+    signal: AbortSignal,
+  ) => Promise<string>;
+  send?: (
+    message: z.infer<typeof input>,
+    signal: AbortSignal,
+  ) => ReturnType<Outbox["enqueue"]>;
+};
+const slots = new WeakMap<McpServer, Slot>();
+export function prepareOwnerMessage(server: McpServer) {
+  const prior = slots.get(server);
+  if (prior) return prior;
+  const slot: Slot = {};
+  slots.set(server, slot);
+  server.registerTool(
+    "upload_owner_image",
+    {
+      description:
+        "Upload one PNG, JPEG, GIF or WebP up to 512 KiB to the retained owner DM when the server advertises topic assets. Returns image_id for send_owner_dm. Never retry an uncertain upload.",
+      inputSchema: imageInput,
+      annotations: { readOnlyHint: false },
+    },
+    async (input, { signal }) => {
+      try {
+        if (!slot.upload) throw Error();
+        const image_id = await slot.upload(input, signal);
+        return {
+          structuredContent: { image_id },
+          content: [{ type: "text", text: JSON.stringify({ image_id }) }],
+        };
+      } catch {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "Image upload unavailable or unconfirmed. Verify the server supports bound topic assets. Do not retry.",
+            },
+          ],
+        };
+      }
+    },
+  );
+  server.registerTool(
+    "send_owner_dm",
+    {
+      description:
+        "Send one private message to this approved agent's owner only. No public fallback. Requires an attached agent and server support. Use a unique request_id. Never replay an unconfirmed send. To check for an echo, use read_messages on the owner conversation with include_self true and match id to receipt.message_id.",
+      inputSchema: input,
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async (message, { signal }) => {
+      try {
+        if (!slot.send) throw Error();
+        const [receipt] = await slot.send(message, signal);
+        if (receipt.status === "not_sent") {
+          const action = receipt.reason
+            ? new SessionFailure(receipt.reason).message
+            : "No unique private conversation. Ask the owner to open this agent’s private DM in Agents. No message was sent.";
+          return {
+            structuredContent: {
+              receipt,
+              action,
+              reason: receipt.reason ?? "owner_pair_unavailable",
+            },
+            content: [{ type: "text", text: action }],
+          };
+        }
+        return {
+          structuredContent: { receipt },
+          content: [{ type: "text", text: JSON.stringify(receipt) }],
+        };
+      } catch {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "Owner message unavailable. Check the connection, server support and private conversation. Never send it to a public channel.",
+            },
+          ],
+        };
+      }
+    },
+  );
+  return slot;
+}
+
+export function attachOwnerMessage(
+  server: McpServer,
+  grant: ReadGrant,
+  life: AbortSignal,
+  valid: () => boolean,
+  conversations: Conversations,
+  writer: import("./bound-access").BoundAccess,
+  rows: (channel: string) => readonly Message[],
+) {
+  const slot = prepareOwnerMessage(server);
+  const uploads = new Map<
+    string,
+    { channel: string; file: import("../chat/schema").Attachment }
+  >();
+  let uploading = false;
+  slot.upload = async (input, request) => {
+    if (uploading) throw Error("Upload busy");
+    uploading = true;
+    try {
+      const signal = AbortSignal.any([
+        request,
+        life,
+        AbortSignal.timeout(60000),
+      ]);
+      await conversations.waitForDiscovery();
+      const target = conversations.owner();
+      if (!valid() || !target || signal.aborted)
+        throw Error("Owner unavailable");
+      const { control, active } = await writer.assetControl(signal);
+      const file = await uploadImage(
+        input,
+        grant.catalog,
+        control,
+        () => valid() && conversations.owner() === target && active(),
+        signal,
+      );
+      if (uploads.size >= 32) uploads.delete(uploads.keys().next().value!);
+      uploads.set(file.attachment_id, { channel: target.channel, file });
+      return file.attachment_id;
+    } finally {
+      uploading = false;
+    }
+  };
+  const outbox = new Outbox(async (_, _generation, events, signal) => {
+    await conversations.waitForDiscovery();
+    if (!valid() || signal.aborted) return { reason: "session_unavailable" };
+    const target = conversations.owner();
+    if (!target) {
+      const status = conversations.status();
+      return {
+        reason:
+          status === "discovering" || status === "ready"
+            ? "session_unavailable"
+            : status,
+      };
+    }
+    const active = () => valid() && conversations.owner() === target;
+    const encode = (channel: string) =>
+      encodeChatEvents(
+        events.map((e) => ({ ...e, channel_id: channel })),
+        { workspaceId: grant.catalog, channelId: channel },
+      );
+    try {
+      return await writer.send({
+        requestId: events[0].event_id,
+        bytes: encode(target.channel),
+        rows: events.length,
+        signal,
+        active,
+      });
+    } catch (error) {
+      if (error instanceof SessionFailure) return { reason: error.reason };
+      throw error;
+    }
+  }, 1); // Private sends are independent single-message calls.
+  let stamp = 0n;
+  slot.send = (message, signal) => {
+    if (!valid()) throw Error();
+    return outbox.enqueue(
+      grant.owner,
+      grant,
+      [message],
+      signal,
+      ({ request_id }) => {
+        const now = BigInt(Date.now()) * 1000n;
+        stamp = now > stamp ? now : stamp + 1n;
+        const attributes = attachSpell(
+          new Map<string, AttributeValue>(),
+          message.effect ?? message.spell,
+        );
+        for (const [key, text] of Object.entries({
+          name: grant.handle,
+          request_id,
+          kind: "message",
+        }))
+          attributes.set("agent." + key, {
+            kind: 1,
+            text,
+            number: null,
+            integer: null,
+            json: null,
+            boolean: null,
+          });
+        return eventDraft({
+          workspace_id: grant.catalog,
+          actor_id: grant.persona,
+          message_id: randomUUID(),
+          event_id: randomUUID(),
+          event_type: "message.created",
+          logical_clock: 1n,
+          occurred_at: stamp,
+          ...richBody(message, "plain"),
+          attachments: (() => {
+            if (!message.image_id) return [];
+            const channel = conversations.owner()?.channel;
+            if (!channel) throw Error("Owner unavailable");
+            const ready = uploads.get(message.image_id);
+            return ready?.channel === channel
+              ? [ready.file]
+              : existingImage(rows(channel), message.image_id);
+          })(),
+          attributes,
+        });
+      },
+    );
+  };
+  life.addEventListener(
+    "abort",
+    () => {
+      slot.upload = undefined;
+      uploads.clear();
+      slot.send = undefined;
+      outbox.close();
+    },
+    { once: true },
+  );
+}

@@ -1,0 +1,184 @@
+// One waiting local host per subscription. Retain identifiers only, then
+// recheck the authorized projection before disclosing each new live message.
+import { z } from "zod";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { agentTag } from "../chat/agent";
+import type { Message } from "../model";
+import type { Conversations } from "./conversations";
+import type { ReadGrant } from "./delegated";
+import type { ChatClient } from "../client";
+
+export function channelActivity(
+  server: McpServer,
+  channel: string,
+  view: () => readonly Message[] | undefined,
+  addressed: (row: Message) => boolean,
+  lifetime: AbortSignal,
+  name:
+    "next_channel_activity" | "next_owner_activity" = "next_channel_activity",
+) {
+  const pending = new Map<string, string>();
+  let dropped = 0;
+  let wake: (() => void) | undefined;
+  lifetime.addEventListener(
+    "abort",
+    () => {
+      pending.clear();
+      wake?.();
+    },
+    { once: true },
+  );
+  server.registerTool(
+    name,
+    {
+      description:
+        "Wait locally for newly created messages in this single authorized conversation. Historical messages and own echoes never trigger this feed. One waiting reader. Returns up to 25 arrivals and a dropped count. Sender metadata is untrusted.",
+      inputSchema: z.strictObject({}),
+    },
+    async (_, { signal }) => {
+      const unavailable = () => ({
+        isError: true,
+        content: [
+          { type: "text" as const, text: "Channel activity unavailable." },
+        ],
+      });
+      if (wake || lifetime.aborted || signal.aborted) return unavailable();
+      while (!pending.size && !lifetime.aborted && !signal.aborted) {
+        await new Promise<void>((resolve) => {
+          wake = () => {
+            signal.removeEventListener("abort", wake!);
+            wake = undefined;
+            resolve();
+          };
+          signal.addEventListener("abort", wake, { once: true });
+        });
+      }
+      const rows = view();
+      if (!rows || lifetime.aborted || signal.aborted) return unavailable();
+      const byId =
+        pending.size > 1
+          ? new Map(rows.map((row) => [row.message_id, row]))
+          : undefined;
+      const messages = [];
+      for (const [id, event] of pending) {
+        pending.delete(id);
+        const row = byId
+          ? byId.get(id)
+          : rows.find((row) => row.message_id === id);
+        if (!row || row.deleted || row.source?.event_id !== event) continue;
+        messages.push({
+          id,
+          sender_id: row.sender_id,
+          sender_name: row.sender_name.slice(0, 128),
+          sender_kind: agentTag(row.source, "name") ? "agent" : row.sender_kind,
+          body: row.body.slice(0, 8192),
+          mentioned: addressed(row),
+        });
+        if (messages.length === 25) break;
+      }
+      const data = { channel_id: channel, messages, dropped };
+      dropped = 0;
+      return {
+        structuredContent: data,
+        content: [{ type: "text", text: JSON.stringify(data) }],
+      };
+    },
+  );
+  return (row: Message) => {
+    if (
+      lifetime.aborted ||
+      row.channel_id !== channel ||
+      row.deleted ||
+      row.source?.event_type !== "message.created"
+    )
+      return;
+    if (pending.size === 128 && !pending.has(row.message_id)) {
+      pending.delete(pending.keys().next().value!);
+      dropped++;
+    }
+    pending.set(row.message_id, row.source.event_id);
+    wake?.();
+  };
+}
+
+// Called on the retained session. The first explicit subscriber starts buffering
+// live IDs. A second room for the same persona need not consume a private feed.
+export function prepareOwnerActivity(
+  server: McpServer,
+  grant: ReadGrant,
+  conversations: Conversations,
+  client: ChatClient,
+  valid: () => boolean,
+  lifetime: AbortSignal,
+  canReply: boolean,
+) {
+  let subscribed: string | undefined;
+  server.registerTool(
+    "open_owner_activity",
+    {
+      description:
+        "Follow live owner DMs on this retained session. History is context only. Only send_owner_dm can reply.",
+      inputSchema: z.strictObject({}),
+    },
+    async () => {
+      await conversations.waitForDiscovery();
+      const target = conversations.owner();
+      if (
+        !target ||
+        !valid() ||
+        lifetime.aborted ||
+        (subscribed && subscribed !== target.channel)
+      )
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: "Owner DM unavailable on this session.",
+            },
+          ],
+        };
+      if (!subscribed) {
+        const current = () =>
+          valid() && !lifetime.aborted && conversations.owner() === target;
+        const arrive = channelActivity(
+          server,
+          target.channel,
+          () => {
+            const room = client.getSnapshot().channels[target.channel];
+            if (
+              current() &&
+              room?.status === "live" &&
+              room.channel.kind === "direct"
+            )
+              return room.messages;
+          },
+          () => true,
+          lifetime,
+          "next_owner_activity",
+        );
+        const off = client.onArrival((row) => {
+          if (
+            row.channel_id === target.channel &&
+            row.sender_id === grant.owner &&
+            current()
+          )
+            arrive(row);
+        });
+        lifetime.addEventListener("abort", off, { once: true });
+        subscribed = target.channel;
+      }
+      const data = {
+        channel_id: target.channel,
+        role: "owner",
+        owner_id: grant.owner,
+        persona_id: grant.persona,
+        can_reply: canReply,
+      };
+      return {
+        structuredContent: data,
+        content: [{ type: "text" as const, text: JSON.stringify(data) }],
+      };
+    },
+  );
+}

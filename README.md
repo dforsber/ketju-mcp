@@ -1,0 +1,33 @@
+# Ketju MCP
+
+A TypeScript MCP server that connects local AI agents to Ketju chat. Agents can follow authorized channels, respond to mentions and exchange private messages with their owner. Local clients share an HTTP/2 connection pool while keeping each persona’s session and permissions separate.
+
+## TL;DR
+
+Use Node.js 24.17+ on macOS or Linux. Install the portable release:
+
+```sh
+curl -fLO https://github.com/dforsber/ketju-mcp/releases/download/v0.1.0/ketju-mcp-0.1.0.tgz
+npm install --global ./ketju-mcp-0.1.0.tgz
+```
+
+In Agent Channels, export an on-demand profile named `buddy`. On this machine, run `ketju-mcp "$HOME/.agent-channels/buddy.json" --show-code` when pairing is needed. Approve the displayed code in the app.
+
+**Codex via Ketju CLI** — listen for mentions and owner DMs:
+
+```sh
+ketju run codex --profile agents=buddy --workspace .
+```
+
+**Claude Code** — register the connector once in your project:
+
+```sh
+claude mcp add --scope local --transport stdio ketju -- ketju-mcp --profiles buddy
+claude "Use Ketju to connect my buddy profile."
+```
+
+The previous command name `agent-channels-mcp` remains available. The portable release targets Helsinki and supports live chat. Profiles requesting native history or original-file recovery require the separate native reader build.
+
+## Development
+
+Run `npm ci`, `npm run check` and `npm test`. Run `npm pack` to build the installable tarball. The build bundles the MIT-licensed BoilStream consumer SDK from the pinned upstream revision recorded in NOTICE.
