@@ -480,7 +480,7 @@ it("wakes once for direct prose in an approved stream and reads without granting
         (await call("list_conversations")).structuredContent,
       ).toMatchObject({ conversations: [{ ready: true }] }),
     );
-    const send = (n: number, body: string, actor = 7) =>
+    const send = (n: number, body: string, actor = 7, root?: number) =>
       source.push(
         eventDraft({
           event_type: "message.created",
@@ -489,6 +489,7 @@ it("wakes once for direct prose in an approved stream and reads without granting
           event_id: id(n + 50),
           message_id: id(n),
           actor_id: id(actor),
+          ...(root && {thread_root_id: id(root), reply_to_id: id(root)}),
           occurred_at: BigInt(Date.now()) * 1000n,
           logical_clock: 1n,
           body_format: "plain",
@@ -521,6 +522,24 @@ it("wakes once for direct prose in an approved stream and reads without granting
     expect(
       (await call("wait_for_mention", { wait_ms: 1 })).structuredContent,
     ).toEqual({ cursor: null });
+    const followup = call("wait_for_mention", { wait_ms: 2000 });
+    send(15, "A new topic", 2);
+    send(16, "Can you explain?", 7, 15);
+    expect((await followup).structuredContent).toEqual({ cursor: id(16) });
+    expect((await call("read_mentions")).structuredContent).toMatchObject({
+      messages: [{ id: id(16), thread_root: id(15) }],
+    });
+    send(17, "Unrelated thread", 7, 10);
+    await vi.waitFor(async () => expect((await call("read_messages", {
+      channel_id: channel, include_self: true, limit: 1,
+    })).structuredContent).toMatchObject({ messages: [{id: id(17)}] }));
+    expect((await call("read_mentions")).structuredContent).toMatchObject({messages: []});
+    expect((await call("read_messages", {
+      channel_id: channel, include_self: true, before_message: id(17), limit: 2,
+    })).structuredContent).toMatchObject({messages: [{id: id(15)}, {id: id(16)}]});
+    expect((await call("read_messages", {
+      channel_id: channel, before_message: id(90),
+    })).isError).toBe(true);
     expect(source.liveReaders(channel)).toBe(1);
     expect((await host.listTools()).tools.map((t) => t.name)).not.toContain(
       "send_messages",

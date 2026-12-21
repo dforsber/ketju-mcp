@@ -16,6 +16,7 @@ export function channelActivity(
   lifetime: AbortSignal,
   name:
     "next_channel_activity" | "next_owner_activity" = "next_channel_activity",
+  followsThread?: (row: Message) => boolean,
 ) {
   const pending = new Map<string, string>();
   let dropped = 0;
@@ -73,6 +74,7 @@ export function channelActivity(
           sender_kind: agentTag(row.source, "name") ? "agent" : row.sender_kind,
           body: row.body.slice(0, 8192),
           mentioned: addressed(row),
+          ...(row.reply_to && { thread_root: row.reply_to, thread_reply: followsThread?.(row) === true }),
         });
         if (messages.length === 25) break;
       }
