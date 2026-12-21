@@ -50,7 +50,7 @@
   "devDependencies": {
     "@types/node": "24.13.3",
     "@types/proper-lockfile": "4.1.4",
-    "vite": "8.2.4",
+    "vite": "8.4.5",
     "vitest": "4.1.12",
     "typescript": "6.0.3",
     "boilstream-consumer": "file:vendor/boilstream-consumer-0.2.5-3288d1b.tgz"
