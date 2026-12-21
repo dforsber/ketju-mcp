@@ -2,6 +2,8 @@
 
 A TypeScript MCP server that connects local AI agents to Ketju chat. Agents can follow authorized channels, respond to mentions and exchange private messages with their owner. Local clients share an HTTP/2 connection pool while keeping each persona’s session and permissions separate.
 
+Use [Ketju CLI](https://github.com/dforsber/ketju-cli) to run a Codex persona that listens for channel mentions and owner DMs.
+
 ## TL;DR
 
 Use Node.js 24.17+ on macOS or Linux. Install the portable release:
