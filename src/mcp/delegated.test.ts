@@ -126,8 +126,9 @@ it("delivers a V3 event for the delegated actor and closes the stream on revocat
     source.close();
   }
 });
-it("runs ten agents on one host and keeps nine live when one disconnects", async () => {
-  const agents = Array.from({ length: 10 }, (_, i) => ({
+it.each([1, 10])("keeps %i agents current without idle server requests", async (count) => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const agents = Array.from({ length: count }, (_, i) => ({
     target: {
       ...grant,
       persona: id(100 + i),
@@ -172,10 +173,24 @@ it("runs ten agents on one host and keeps nine live when one disconnects", async
         });
       }),
     );
-    expect(source.liveReaders(grant.channel)).toBe(10);
+    expect(source.liveReaders(grant.channel)).toBe(count);
+    const requestsAfterSetup = source.calls.length;
+    // This fetch fixture uses the heartbeat-based V3 transport. The native
+    // SDK negotiates quiet H2 separately on a real TLS connection.
+    for (let interval = 0; interval < 6; interval++) {
+      source.heartbeat(grant.channel);
+      await vi.advanceTimersByTimeAsync(20_000);
+    }
+    await Promise.all(readers.map(({ host }) =>
+      host.callTool({ name: "list_conversations", arguments: {} })));
+    expect(source.calls.slice(requestsAfterSetup)).toEqual([]);
+    for (const { auth } of agents) {
+      expect(auth.producer.bind).toHaveBeenCalledOnce();
+      expect(auth.release).not.toHaveBeenCalled();
+    }
     agents[0].life.abort();
     await readers[0].reader.closed;
-    await vi.waitFor(() => expect(source.liveReaders(grant.channel)).toBe(9));
+    await vi.waitFor(() => expect(source.liveReaders(grant.channel)).toBe(count - 1));
     expect(agents[0].auth.release).toHaveBeenCalledOnce();
     source.push(
       eventDraft({
@@ -209,7 +224,7 @@ it("runs ten agents on one host and keeps nine live when one disconnects", async
       expect(auth.producer.bind).toHaveBeenCalledOnce();
     }
     expect(source.calls.filter((c) => c.path === "/stream/v3")).toHaveLength(
-      10,
+      count,
     );
   } finally {
     agents.forEach(({ life }) => life.abort());

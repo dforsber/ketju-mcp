@@ -1,6 +1,7 @@
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
+import { hash } from "node:crypto";
+import { chmod, lstat, mkdir, readFile, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -56,8 +57,10 @@ async function endpoint() {
   const st = await lstat(dir);
   if (!st.isDirectory() || st.uid !== process.getuid?.() || st.mode & 0o077)
     throw Error("Private profile directory required");
-  // A new client must never delegate setup to an older resident process.
-  const path = join(dir, ".mcp-bound.sock");
+  // Key the host by the running connector build. The portable and native
+  // launchers can coexist, including two builds with the same package version.
+  const build = hash("sha256", await readFile(process.argv[1]), "base64url");
+  const path = join(dir, ".mcp-" + build.slice(0, 10));
   if (Buffer.byteLength(path) > 102) throw Error("Local socket path too long");
   return path;
 }
