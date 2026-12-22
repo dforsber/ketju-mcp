@@ -82,8 +82,7 @@ async function watch(path, threadId, server, ...extra) {
       capabilities: { experimentalApi: true },
     });
     send({ method: "initialized" });
-    let after,
-      next = 0;
+    let after;
     async function check() {
       const { thread } = await call("thread/read", {
         threadId,
@@ -109,7 +108,7 @@ async function watch(path, threadId, server, ...extra) {
       const cursor = result.structuredContent.cursor;
       if (cursor === null) continue;
       if (!/^[a-f0-9-]{36}$/i.test(cursor) || cursor === after) throw Error();
-      if (Date.now() < next || !(await check())) {
+      if (!(await check())) {
         await pause(1500);
         continue;
       }
@@ -127,7 +126,6 @@ async function watch(path, threadId, server, ...extra) {
         ],
       });
       after = cursor;
-      next = Date.now() + 15000;
     }
   } finally {
     ws.terminate();
