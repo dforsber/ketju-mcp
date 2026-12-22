@@ -14,6 +14,7 @@ type Receipt = {
   reason?: Reason;
   failure?: BoundWriteFailure["failure"];
   http_status?: number;
+  denial?: BoundWriteFailure["denial"];
   event_id?: string;
   failed_at?: string;
 };
@@ -97,6 +98,7 @@ export class Outbox {
             ...(error && {
               failure: error.failure,
               http_status: error.status,
+              ...(error.denial && { denial: error.denial }),
               event_id: fresh[0].event.event_id,
               failed_at: new Date().toISOString(),
             }),

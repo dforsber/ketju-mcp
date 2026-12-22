@@ -661,6 +661,29 @@ it("replaces an expired cached binding before a new send with no timer", async (
   }
 });
 
+it.each([
+  ["Producer binding expired", "binding_expired"],
+  ["Producer binding required", "binding_required"],
+  ["Message write not permitted", "message_write_denied"],
+  ["Topic access denied", "topic_denied"],
+  ["Message write not permitted: secret", undefined],
+  ["secret".repeat(900), undefined],
+])("reports only known owner write refusal reasons", async (message, expected) => {
+  const request = vi.fn(async () => Response.json({ error: message }, { status: 403 }));
+  const { send, close } = await open(async () => reply(), {
+    producer: { owner: () => endpoint, bind: async () => write() },
+    connection: fixtureConnection(request),
+  });
+  try {
+    const result = await send("refused");
+    const { receipt } = result.structuredContent as { receipt: { status: string; denial?: string } };
+    expect(receipt.status).toBe("unconfirmed");
+    expect(receipt.denial).toBe(expected);
+    expect(JSON.stringify(result)).not.toContain("secret");
+    expect(request).toHaveBeenCalledOnce();
+  } finally { await close(); }
+});
+
 it.each([401, 403, 421, 429, 503, 200, 0])(
   "reports safe diagnostic details after %s without replay or poisoning late receipts",
   async (status) => {

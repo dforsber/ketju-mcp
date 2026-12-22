@@ -229,12 +229,30 @@ export type ArrowWrite = Pick<IngestAccess, "signal" | "active"> & {
   rows: number;
 };
 
-// Keep diagnostics independent of the response body and transport exception.
-// Neither one is safe to forward to an MCP client.
+// Only fixed protocol reasons are safe to expose. Error bodies may contain
+// credentials or message content. Limit both the bytes and time spent on a 403.
+const denials = new Map([
+  ["Producer binding required", "binding_required"],
+  ["Producer binding expired", "binding_expired"],
+  ["Message write not permitted", "message_write_denied"],
+  ["Topic access denied", "topic_denied"],
+] as const);
+async function writeDenial(response: Response, signal: AbortSignal) {
+  try {
+    const limited = await metadata(response, AbortSignal.any([signal, AbortSignal.timeout(750)]));
+    const data: unknown = await limited.json();
+    if (!data || typeof data !== "object" || !("error" in data)) return;
+    for (const [message, code] of denials) if (data.error === message) return code;
+  } catch {
+    // The original HTTP status remains available on malformed or slow responses.
+  }
+}
+
 export class BoundWriteFailure extends Error {
   constructor(
     readonly failure: "http" | "transport" | "invalid_receipt",
     readonly status?: number,
+    readonly denial?: Awaited<ReturnType<typeof writeDenial>>,
   ) {
     super("Bound write unconfirmed");
   }
@@ -283,6 +301,9 @@ async function sendArrow(
   });
   checkAccess(input, response);
   if (!response.ok || response.redirected) {
+    if (scope && response.status === 403 && !response.redirected) {
+      throw new BoundWriteFailure("http", 403, await writeDenial(response, signal));
+    }
     discardResponse(response);
     if (scope) throw new BoundWriteFailure("http", response.status);
     return false;
