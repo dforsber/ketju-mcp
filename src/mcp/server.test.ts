@@ -497,3 +497,106 @@ it("two labels using one account share self filtering", async () => {
     { sender_id: b.account, sender_verified: false, tags: { name: "planner" } },
   ]);
 });
+
+it("can confirm a lost intake ACK from the author's scoped echo and route drill-downs to separate threads", async () => {
+  const bus = transport(),
+    buddy = await bus.agent("buddy", "codex"),
+    reader = await bus.agent("visitor", "other", "read");
+  const deliver = bus.sendEvents.getMockImplementation()!;
+  bus.sendEvents.mockImplementationOnce(async (channel, events) => {
+    await deliver(channel, events);
+    throw Error("ack lost after delivery");
+  });
+  const first = (
+    await buddy.send({ request_id: "series-1", body: "First introduction" })
+  ).structuredContent!;
+  expect(first.status).toBe("unconfirmed");
+  expect(
+    (await buddy.read({ include_self: true })).structuredContent?.messages,
+  ).toMatchObject([{ id: first.message_id, sender_id: buddy.account }]);
+  const second = (
+    await buddy.send({ request_id: "series-2", body: "Second introduction" })
+  ).structuredContent!;
+  for (const [index, parent] of [first, second].entries()) {
+    expect(
+      (
+        await buddy.send({
+          request_id: "detail-" + index,
+          body: "Thread detail",
+          reply_to: parent.message_id,
+        })
+      ).structuredContent?.status,
+    ).toBe("accepted");
+  }
+  const rows = (await reader.read()).structuredContent!.messages as {
+    id: string;
+    thread_root?: string;
+    reply_to?: string;
+  }[];
+  expect(rows.filter((row) => !row.thread_root).map((r) => r.id)).toEqual([
+    first.message_id,
+    second.message_id,
+  ]);
+  expect(
+    rows
+      .filter((row) => row.thread_root)
+      .map((r) => [r.thread_root, r.reply_to]),
+  ).toEqual([first, second].map((r) => [r.message_id, r.message_id]));
+  expect(bus.sendEvents).toHaveBeenCalledTimes(4);
+});
+
+it("finds the exact parent beyond the last page and wakes only for a matching scoped echo", async () => {
+  const bus = transport(),
+    buddy = await bus.agent("buddy", "codex"),
+    member = await bus.agent("visitor", "other", "read");
+  const parent = (await buddy.send({ request_id: "old", body: "parent" }))
+    .structuredContent!.message_id;
+  for (let i = 0; i < 27; i++)
+    await buddy.send({ request_id: "more-" + i, body: "another post" });
+  expect(
+    (await buddy.read({ include_self: true, limit: 25 })).structuredContent!
+      .messages,
+  ).not.toContainEqual(expect.objectContaining({ id: parent }));
+  expect(
+    (await buddy.read({ message_id: parent, include_self: true }))
+      .structuredContent!.messages,
+  ).toMatchObject([{ id: parent }]);
+  expect(
+    (await buddy.read({ message_id: parent })).structuredContent!.messages,
+  ).toEqual([]);
+  expect(
+    (await member.read({ message_id: parent, channel_id: id(3) })).isError,
+  ).toBe(true);
+  expect(
+    (await member.read({ message_id: parent, before_message: parent })).isError,
+  ).toBe(true);
+  const target = id(901),
+    event = (message_id: string) =>
+      eventDraft({
+        workspace_id: scope.workspaceId,
+        channel_id,
+        actor_id: buddy.account,
+        message_id,
+        event_id: crypto.randomUUID(),
+        occurred_at: BigInt(Date.now()) * 1000n,
+        logical_clock: 1n,
+        event_type: "message.created",
+        body: "same text",
+        body_format: "plain",
+      });
+  let finished = false;
+  const result = member
+    .read({ message_id: target, wait_ms: 2000 })
+    .then((page) => {
+      finished = true;
+      return page;
+    });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await bus.sendEvent({}, event(id(902)));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(finished).toBe(false);
+  await bus.sendEvent({}, event(target));
+  expect((await result).structuredContent!.messages).toMatchObject([
+    { id: target },
+  ]);
+});

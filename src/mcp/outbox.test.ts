@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { it, expect, vi } from "vitest";
+import { SessionFailure } from "./session-cache";
+import { BoundWriteFailure } from "../stream/transport";
 import { Outbox } from "./outbox";
 import { eventDraft, type ChatEvent } from "../chat/schema";
 import { id } from "../directory/test-fixtures";
@@ -87,4 +89,24 @@ it("keeps an unresolved receipt while completed calls turn over", async () => {
   box.close();
   expect(await duplicate).toEqual(await first);
   expect(submit).toHaveBeenCalledTimes(521);
+});
+
+it("distinguishes a setup refusal before writing from an ambiguous HTTP result after submission", async () => {
+  const { submit, add } = fixture();
+  submit.mockRejectedValueOnce(new SessionFailure("slow_down"));
+  expect(await add(id(3), "before")).toMatchObject([
+    { status: "not_sent", reason: "slow_down" },
+  ]);
+  submit.mockRejectedValueOnce(new BoundWriteFailure("http", 503));
+  const result = await add(id(3), "after");
+  expect(result).toMatchObject([
+    {
+      status: "unconfirmed",
+      http_status: 503,
+      failure: "http",
+      event_id: expect.any(String),
+    },
+  ]);
+  expect(await add(id(3), "after")).toEqual(result);
+  expect(submit).toHaveBeenCalledTimes(2);
 });

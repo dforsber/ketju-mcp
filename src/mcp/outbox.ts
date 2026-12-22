@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { SessionFailure } from "./session-cache";
 import type { ChatEvent } from "../chat/schema";
 import { BoundWriteFailure } from "../stream/transport";
 
@@ -143,7 +144,8 @@ export class Outbox {
       );
     } catch (error) {
       // The write may have reached its owner. Never replay it here.
-      if (error instanceof BoundWriteFailure) failure = error;
+      if (error instanceof SessionFailure) accepted = { reason: error.reason };
+      else if (error instanceof BoundWriteFailure) failure = error;
     } finally {
       for (const job of jobs) {
         if (!this.pending.delete(job.id)) continue;
