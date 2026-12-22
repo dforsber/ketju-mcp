@@ -58,3 +58,16 @@ it("only reuses a visible raster asset from the destination conversation", () =>
     expect(() => existingImage(rows, id)).toThrow();
   expect(() => existingImage([msg], crypto.randomUUID())).toThrow();
 });
+
+it("keeps literal media URLs intact in HTML report prose and handles explicit link labels", () => {
+  const url = "https://my-site.example/video-clips/a_b.mp4";
+  const { body } = richBody(
+    {
+      format: "html",
+      body: "<p>Clip (" + url + '). <a href="' + url + '">' + url + "</a></p>",
+    },
+    "plain",
+  );
+  expect(body).toContain("(<" + url + ">).");
+  expect(body).toContain("](<" + url + ">)");
+});

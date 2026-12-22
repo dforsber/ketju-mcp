@@ -20,10 +20,36 @@ export const richFields = {
 function markdownText(s: string) {
   return s.replace(/[\\`*_{}\[\]<>#!|~+-]/g, "\\$&");
 }
-function convert(node: T.Node, depth: number, literal = false): string {
+// GFM bare links retain backslashes inside hostnames and filenames. Emit
+// autolinks for URLs in report prose and escape the surrounding prose only.
+function reportText(value: string) {
+  const parts: string[] = [];
+  let end = 0;
+  for (const match of value.matchAll(/\bhttps?:\/\/[^\s<>"`\\]+/gi)) {
+    const raw = match[0].replace(/[.,!?:;]+$/, "");
+    const link = raw.replace(/\)+$/, (suffix) => {
+      const prefix = raw.slice(0, -suffix.length);
+      const balance =
+        (prefix.match(/\(/g)?.length ?? 0) - (prefix.match(/\)/g)?.length ?? 0);
+      return suffix.slice(0, Math.max(0, balance));
+    });
+    if (!safeLink(link)) continue;
+    parts.push(markdownText(value.slice(end, match.index)), "<" + link + ">");
+    end = match.index + link.length;
+  }
+  return parts.join("") + markdownText(value.slice(end));
+}
+function convert(
+  node: T.Node,
+  depth: number,
+  literal = false,
+  inLink = false,
+): string {
   if (depth > 48) throw Error("HTML nesting limit");
   if (node.nodeName === "#text" && "value" in node)
-    return literal ? node.value : markdownText(node.value.replace(/\s+/g, " "));
+    return literal
+      ? node.value
+      : (inLink ? markdownText : reportText)(node.value.replace(/\s+/g, " "));
   if (
     !("tagName" in node) ||
     node.namespaceURI !== "http://www.w3.org/1999/xhtml"
@@ -49,7 +75,12 @@ function convert(node: T.Node, depth: number, literal = false): string {
     return "";
   const text = node.childNodes
     .map((n) =>
-      convert(n, depth + 1, literal || tag === "pre" || tag === "code"),
+      convert(
+        n,
+        depth + 1,
+        literal || tag === "pre" || tag === "code",
+        inLink || tag === "a",
+      ),
     )
     .join("");
   if (literal) return text;
