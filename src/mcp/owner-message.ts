@@ -1,3 +1,4 @@
+import { typingTool } from "./typing-tool";
 import { imageInput, uploadImage } from "./image-upload";
 import { richFields, richBody, existingImage } from "./rich-message";
 import type { Message } from "../model";
@@ -123,8 +124,21 @@ export function attachOwnerMessage(
   conversations: Conversations,
   writer: import("./bound-access").BoundAccess,
   rows: (channel: string) => readonly Message[],
+  typingEnabled = false,
 ) {
   const slot = prepareOwnerMessage(server);
+  if (typingEnabled) typingTool(server).owner = (id) => {
+    const target = conversations.owner();
+    if (!target || target.channel !== id) return;
+    const active = () => valid() && !life.aborted && conversations.owner() === target;
+    if (!active()) throw Error();
+    const scope = {workspaceId: grant.catalog, channelId: id};
+    return {scope, actor: grant.persona, send: async (event, signal) => {
+      const result = await writer.send({ requestId: event.event_id, bytes: encodeChatEvents([event], scope),
+        rows: 1, signal: AbortSignal.any([signal, life]), active });
+      return result === true;
+    }};
+  };
   const uploads = new Map<
     string,
     { channel: string; file: import("../chat/schema").Attachment }

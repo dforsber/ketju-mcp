@@ -1,3 +1,4 @@
+import { typingPolicyEnabled } from "../chat/typing-policy";
 import { prepareOwnerActivity } from "./channel-activity";
 import {
   boundAccess,
@@ -184,8 +185,10 @@ export function openDelegatedReader(
     canSubmit: posting?.allowed,
     getBinding: (context) => readPrimary(context),
   };
+  const typingEnabled = typingPolicyEnabled(process.env.KETJU_TYPING_WORKSPACES, grant.issuer, grant.catalog);
   const connection = createTypedConnection({
     workspaceId: grant.catalog,
+    typingEvents: typingEnabled,
     person: {
       id: grant.persona,
       kind: "agent",
@@ -281,6 +284,7 @@ export function openDelegatedReader(
       conversations,
       ownerWriter,
       channel=>client.getSnapshot().channels[channel]?.messages ?? [],
+      typingEnabled,
     );
   if (!grant.audience && (authority.history || authority.ownerHistory))
     attachHistory(

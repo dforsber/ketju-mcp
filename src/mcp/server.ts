@@ -1,3 +1,4 @@
+import { typingTool } from "./typing-tool";
 import { richFields, richBody, existingImage, imageRefs } from "./rich-message";
 import type { Conversations } from "./conversations";
 import { isRestored, type OwnerInbox } from "./owner-inbox";
@@ -405,6 +406,12 @@ export function agentServer(
       throw new Refused("Read-only conversation.");
     return view;
   };
+  const typing = transport.typingEvents ? typingTool(server) : undefined;
+  if (typing) typing.primary = (id) => {
+    if (!grants.has(id)) return;
+    const view = writable(id);
+    return { scope: transport.scope(view.channel), actor, send: (event, signal) => transport.sendEvent(view.channel, event, signal) };
+  };
   const outbox = new Outbox(async (key, generation, events, signal) => {
     const view = writable(key);
     if (inboxes.get(key) !== generation)
@@ -414,6 +421,7 @@ export function agentServer(
   const previousClose = server.server.onclose;
   server.server.onclose = () => {
     readers.current = undefined;
+    if (typing) { typing.primary = undefined; typing.owner = undefined; }
     off();
     for (const inbox of inboxes.values()) inbox.close();
     inboxes.clear();
@@ -425,6 +433,7 @@ export function agentServer(
     list: async () =>
       result({
         agent: { ...identity, actor_id: actor },
+        ...(transport.typingEvents && { typing_events: "v1" }),
         ...(conversations && { conversation_status: conversations.status() }),
         conversations: Object.values(client.getSnapshot().channels)
           .filter((v) => valid() && readable(v.channel.id))

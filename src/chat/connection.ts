@@ -42,6 +42,7 @@ export type TypedConnection = Connection & {
  * not a substitute for publisher provenance; actor_id remains descriptive.
  */
 export type TypedSession = {
+  typingEvents?: boolean;
   workspaceId: string;
   person: Person;
   profiles?: Person[];
@@ -303,6 +304,7 @@ export function createTypedConnection(
     sendEvents(channel, [event], signal);
   const connection: TypedConnection = {
     typed: {
+      ...(session.typingEvents && { typingEvents: true }),
       ...(session.prepareIngest && { prepareSend }),
       liveOnly: session.liveOnly,
       messageMutationWindowMs: session.messageMutationWindowMs,

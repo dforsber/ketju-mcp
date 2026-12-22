@@ -3,6 +3,7 @@ import { type Channel, type Message, type Person } from "./model";
 
 export type Connection = {
   typed?: {
+    typingEvents?: boolean;
     liveOnly?: boolean;
     /** Optional ingest preparation for the foreground composer only. */
     prepareSend?(id: string, signal: AbortSignal): Promise<void>;
