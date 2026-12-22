@@ -134,7 +134,6 @@ it("exchanges typed requests and threaded results across independent MCP clients
     "list_conversations",
     "read_messages",
     "create_channel_theme",
-    "agent_overlay",
     "send_messages",
   ]);
   const start = (await b.read()).structuredContent!.cursor;

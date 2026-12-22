@@ -1,4 +1,3 @@
-import { prepareOverlay } from "./overlay";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { themeSpec } from "../features/chat/theme-spec";
 import { artwork } from "../features/chat/theme-art";
@@ -27,5 +26,4 @@ export function prepareThemeTool(server: McpServer) {
       ],
     }),
   );
-  prepareOverlay(server);
 }

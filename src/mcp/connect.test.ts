@@ -128,9 +128,13 @@ it("keeps the original MCP host, one H2 reader and cursor across approval, waits
       "list_conversations",
       "read_messages",
       "create_channel_theme",
-      "agent_overlay",
       "upload_owner_image",
       "send_owner_dm",
+    ]);
+    const removed = await call("agent_overlay", { cue: "open" });
+    expect(removed.isError).toBe(true);
+    expect(removed.content).toEqual([
+      { type: "text", text: expect.stringContaining("not found") },
     ]);
     const design = await call("create_channel_theme", {
       motif: "arcade",
@@ -239,6 +243,7 @@ it("keeps denied requests closed without implicit retries or error details", asy
   const [a, b] = InMemoryTransport.createLinkedPair();
   try {
     await Promise.all([entry.server.connect(a), host.connect(b)]);
+    const initialTools = (await host.listTools()).tools;
     await host.callTool({ name: "connect_agent", arguments: {} });
     const result = await host.callTool({
       name: "connection_status",
@@ -247,7 +252,7 @@ it("keeps denied requests closed without implicit retries or error details", asy
     expect(result.structuredContent).toMatchObject({ state: "unavailable" });
     expect(JSON.stringify(result)).not.toContain("private diagnostic");
     expect(attach).toHaveBeenCalledOnce();
-    expect((await host.listTools()).tools).toHaveLength(8);
+    expect((await host.listTools()).tools).toEqual(initialTools);
     expect(
       (await host.callTool({ name: "list_conversations", arguments: {} }))
         .isError,
@@ -305,7 +310,6 @@ it.each([true, false])(
         "list_conversations",
         "read_messages",
         "create_channel_theme",
-        "agent_overlay",
         "upload_owner_image",
         "send_owner_dm",
         "list_assignments",
@@ -401,7 +405,6 @@ it.each([true, false])(
         "list_conversations",
         "read_messages",
         "create_channel_theme",
-        "agent_overlay",
         "upload_owner_image",
         "send_owner_dm",
         "posting_permission",
