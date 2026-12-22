@@ -93,6 +93,7 @@ export function prepareMentions(server: McpServer, config: DeviceConfig) {
   let live: (() => Message[] | undefined) | undefined;
   const pending = new Map<string, string>();
   let waiting: (() => void) | undefined;
+  let announced: Promise<void> | undefined;
   function unavailable() {
     return {
       isError: true,
@@ -110,6 +111,7 @@ export function prepareMentions(server: McpServer, config: DeviceConfig) {
       const messages = live?.();
       if (!messages) return unavailable();
       pending.clear();
+      announced = undefined;
       return result({
         channel_id: config.channel,
         messages: messages.map((row) => ({
@@ -173,27 +175,24 @@ export function prepareMentions(server: McpServer, config: DeviceConfig) {
       }
       return found;
     };
-    let next = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    function notify() {
-      timer = undefined;
-      if (!live?.()?.length) return;
-      next = Date.now() + 15000;
-      void server.server
-        .notification({
-          method: "notifications/claude/channel",
-          params: { content: wakeText, meta: { channel_id: grant.channel } },
-        })
-        .catch(() => {});
-    }
     const off = client.onArrival((row) => {
       if (!valid() || row.sender_id === grant.persona) return;
       if ((!addressed(row, grant) && !follows(row)) || pending.has(row.message_id)) return;
       if (pending.size >= 25) pending.delete(pending.keys().next().value!);
       pending.set(row.message_id, row.source!.event_id);
       waiting?.();
-      if (config.harness === "claude" && !timer)
-        timer = setTimeout(notify, Math.max(100, next - Date.now()));
+      // One immediate wake covers all unread mentions. Draining the inbox
+      // rearms it, even when the next message follows in the same second.
+      if (config.harness === "claude" && !announced) {
+        const notice = server.server.notification({
+          method: "notifications/claude/channel",
+          params: { content: wakeText, meta: { channel_id: grant.channel } },
+        });
+        announced = notice;
+        void notice.catch(() => {
+          if (announced === notice) announced = undefined;
+        });
+      }
     });
     signal.addEventListener(
       "abort",
@@ -201,7 +200,7 @@ export function prepareMentions(server: McpServer, config: DeviceConfig) {
         off();
         pending.clear();
         live = undefined;
-        clearTimeout(timer);
+        announced = undefined;
         waiting?.();
       },
       { once: true },

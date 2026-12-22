@@ -526,6 +526,7 @@ it("wakes once for direct prose in an approved stream and reads without granting
     send(15, "A new topic", 2);
     send(16, "Can you explain?", 7, 15);
     expect((await followup).structuredContent).toEqual({ cursor: id(16) });
+    await vi.waitFor(() => expect(notices).toHaveLength(2), { timeout: 500 });
     expect((await call("read_mentions")).structuredContent).toMatchObject({
       messages: [{ id: id(16), thread_root: id(15) }],
     });
@@ -560,6 +561,15 @@ it("wakes once for direct prose in an approved stream and reads without granting
       ids.push(...feed.messages.map(m => m.id));
     }
     expect(ids.slice(-170)).toEqual(Array.from({length:170}, (_,i) => id(i + 100)));
+    send(300, "@aino first");
+    send(301, "@aino second");
+    await vi.waitFor(async () => expect((await call("read_messages", {
+      channel_id: channel, limit: 1,
+    })).structuredContent).toMatchObject({ messages: [{ id: id(301) }] }));
+    expect(notices).toHaveLength(3);
+    expect((await call("read_mentions")).structuredContent).toMatchObject({
+      messages: [{ id: id(300) }, { id: id(301) }],
+    });
     expect(source.liveReaders(channel)).toBe(1);
     expect((await host.listTools()).tools.map((t) => t.name)).not.toContain(
       "send_messages",
