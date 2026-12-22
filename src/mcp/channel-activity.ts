@@ -2,7 +2,7 @@
 // recheck the authorized projection before disclosing each new live message.
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { agentTag } from "../chat/agent";
+import { agentTag, spokenLocale } from "../chat/agent";
 import type { Message } from "../model";
 import type { Conversations } from "./conversations";
 import type { ReadGrant } from "./delegated";
@@ -20,6 +20,7 @@ export function channelActivity(
 ) {
   const pending = new Map<string, string>();
   let dropped = 0;
+  let pruneAt = 128;
   let wake: (() => void) | undefined;
   lifetime.addEventListener(
     "abort",
@@ -66,7 +67,8 @@ export function channelActivity(
         const row = byId
           ? byId.get(id)
           : rows.find((row) => row.message_id === id);
-        if (!row || row.deleted || row.source?.event_id !== event) continue;
+        if (!row) { dropped++; continue; }
+        if (row.deleted || row.source?.event_id !== event) continue;
         messages.push({
           id,
           sender_id: row.sender_id,
@@ -74,6 +76,7 @@ export function channelActivity(
           sender_kind: agentTag(row.source, "name") ? "agent" : row.sender_kind,
           body: row.body.slice(0, 8192),
           mentioned: addressed(row),
+          spoken_locale: spokenLocale(row),
           ...(row.reply_to && { thread_root: row.reply_to, thread_reply: followsThread?.(row) === true }),
         });
         if (messages.length === 25) break;
@@ -94,9 +97,16 @@ export function channelActivity(
       row.source?.event_type !== "message.created"
     )
       return;
-    if (pending.size === 128 && !pending.has(row.message_id)) {
-      pending.delete(pending.keys().next().value!);
-      dropped++;
+    // Keep references through bursts up to the authorized projection window.
+    // Prune against that window in batches; delivery still validates edits and deletions.
+    if (pending.size >= pruneAt) {
+      const visible = new Set(view()?.map(message => message.message_id));
+      for (const id of pending.keys()) {
+        if (visible.has(id)) continue;
+        pending.delete(id);
+        dropped++;
+      }
+      pruneAt = pending.size + 128;
     }
     pending.set(row.message_id, row.source.event_id);
     wake?.();

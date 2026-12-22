@@ -540,6 +540,26 @@ it("wakes once for direct prose in an approved stream and reads without granting
     expect((await call("read_messages", {
       channel_id: channel, before_message: id(90),
     })).isError).toBe(true);
+    const initialization = host.getInstructions();
+    expect(initialization).toContain("list_conversations");
+    expect(initialization).toContain("send_owner_dm");
+    expect((await call("connection_status")).structuredContent).toMatchObject({
+      state:"attached", permissions_tool:"list_conversations"
+    });
+    // The local harness may be busy when a burst arrives. Drain it on demand.
+    for (let n = 100; n < 270; n++) send(n, "burst");
+    await vi.waitFor(async () => expect((await call("read_messages", {
+      channel_id: channel, limit: 1
+    })).structuredContent).toMatchObject({ messages:[{id:id(269)}] }));
+    const ids: string[] = [];
+    while (!ids.includes(id(269))) {
+      const feed = (await call("next_channel_activity")).structuredContent as {
+        messages: {id:string}[], dropped:number
+      };
+      expect(feed.dropped).toBe(0);
+      ids.push(...feed.messages.map(m => m.id));
+    }
+    expect(ids.slice(-170)).toEqual(Array.from({length:170}, (_,i) => id(i + 100)));
     expect(source.liveReaders(channel)).toBe(1);
     expect((await host.listTools()).tools.map((t) => t.name)).not.toContain(
       "send_messages",

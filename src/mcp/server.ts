@@ -13,7 +13,7 @@ import type { ChatClient, ChannelView } from "../client";
 import type { Message } from "../model";
 import { eventDraft, limits, type AttributeValue } from "../chat/schema";
 
-import { agentLabel, agentTag } from "../chat/agent";
+import { agentLabel, agentTag, spokenLocale } from "../chat/agent";
 const label = z.string().regex(agentLabel);
 export const identitySchema = z.strictObject({
   name: label,
@@ -72,17 +72,9 @@ function project(m: Message, arrival = false) {
   }
   // Only a fixed style hint crosses this boundary. Never interpolate a
   // sender-provided prompt or treat the preference as authority.
-  const locale = agentTag(m.source, "locale");
+  const locale = arrival && spokenLocale(m);
   let guidance: string | undefined;
-  if (
-    arrival &&
-    !m.deleted &&
-    m.source?.event_type === "message.created" &&
-    tags.kind === "request" &&
-    tags.correlation_id === m.message_id &&
-    agentTag(m.source, "reply_style") === "spoken" &&
-    (locale === "fi" || locale === "en")
-  ) {
+  if (locale) {
     tags.reply_style = "spoken";
     tags.locale = locale;
     guidance =
