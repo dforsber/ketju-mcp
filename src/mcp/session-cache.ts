@@ -5,14 +5,38 @@ import type { ReadGrant } from "./delegated";
 export class SessionFailure extends Error {
   constructor(
     readonly reason:
+      | "transport_unavailable"
+      | "request_timeout"
+      | "session_limit"
+      | "permission_denied"
+      | "pairing_required"
+      | "invalid_grant"
+      | "grant_expired"
+      | "scope_mismatch"
+      | "refresh_unconfirmed"
+      | "conflict"
+      | "protocol_error"
       | "slow_down"
       | "owner_pair_unavailable"
       | "unsupported_conversations"
       | "unauthorized"
       | "session_unavailable",
+    readonly httpStatus?: number,
+    readonly operation?: string,
   ) {
     super(
       {
+        transport_unavailable: "Could not reach Helsinki.",
+        request_timeout: "Helsinki did not respond before the request deadline.",
+        session_limit: "The server's concurrent session limit was reached.",
+        permission_denied: "The server denied this operation for the current grant.",
+        pairing_required: "This profile has no saved machine credential.",
+        invalid_grant: "The server rejected the saved grant. Review this machine in Agents.",
+        grant_expired: "The machine grant expired. Review its expiry in Agents.",
+        scope_mismatch: "The saved grant does not match the requested profile or conversation.",
+        refresh_unconfirmed: "The credential refresh outcome is unknown. No credentials were resubmitted.",
+        conflict: "The server reported a session conflict.",
+        protocol_error: "The response did not match the negotiated protocol.",
         slow_down:
           "Request capacity reached. Keep the existing session and wait before another request.",
         owner_pair_unavailable:

@@ -241,8 +241,12 @@ async function writeDenial(response: Response, signal: AbortSignal) {
   try {
     const limited = await metadata(response, AbortSignal.any([signal, AbortSignal.timeout(750)]));
     const data: unknown = await limited.json();
-    if (!data || typeof data !== "object" || !("error" in data)) return;
-    for (const [message, code] of denials) if (data.error === message) return code;
+    if (!data || typeof data !== "object") return;
+    const error = "error" in data ? data.error : undefined;
+    const reason = "code" in data ? data.code : undefined;
+    for (const [message, code] of denials) {
+      if (error === message || error === code || reason === code) return code;
+    }
   } catch {
     // The original HTTP status remains available on malformed or slow responses.
   }

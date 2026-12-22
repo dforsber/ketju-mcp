@@ -6,7 +6,21 @@ import { BoundWriteFailure } from "../stream/transport";
 export class Refused extends Error {}
 export const batchLimit = 16;
 type Reason = import("./session-cache").SessionFailure["reason"];
-type Submission = boolean | "not_sent" | { reason: Reason };
+type Submission = boolean | "not_sent" | { reason: Reason; httpStatus?: number };
+function writeCode(error: BoundWriteFailure) {
+  if (error.denial) return error.denial;
+  if (error.failure !== "http") return error.failure;
+  switch (error.status) {
+    case 401: return "unauthorized";
+    case 403: return "permission_denied";
+    case 404: return "resource_unavailable";
+    case 409: return "conflict";
+    case 413: return "message_too_large";
+    case 429: return "rate_limited";
+    case 502: case 503: case 504: return "upstream_unavailable";
+    default: return "http_error";
+  }
+}
 type Receipt = {
   request_id: string;
   message_id: string;
@@ -15,6 +29,7 @@ type Receipt = {
   failure?: BoundWriteFailure["failure"];
   http_status?: number;
   denial?: BoundWriteFailure["denial"];
+  code?: string;
   event_id?: string;
   failed_at?: string;
 };
@@ -96,13 +111,14 @@ export class Outbox {
             message_id: event.message_id!,
             request_id: id,
             ...(error && {
+              code: writeCode(error),
               failure: error.failure,
               http_status: error.status,
               ...(error.denial && { denial: error.denial }),
               event_id: fresh[0].event.event_id,
               failed_at: new Date().toISOString(),
             }),
-            ...(typeof accepted === "object" && { reason: accepted.reason }),
+            ...(typeof accepted === "object" && { reason: accepted.reason, code: accepted.reason, ...(accepted.httpStatus && {http_status:accepted.httpStatus}) }),
             status:
               accepted === "not_sent" || typeof accepted === "object"
                 ? "not_sent"
@@ -146,7 +162,7 @@ export class Outbox {
       );
     } catch (error) {
       // The write may have reached its owner. Never replay it here.
-      if (error instanceof SessionFailure) accepted = { reason: error.reason };
+      if (error instanceof SessionFailure) accepted = { reason: error.reason, httpStatus:error.httpStatus };
       else if (error instanceof BoundWriteFailure) failure = error;
     } finally {
       for (const job of jobs) {

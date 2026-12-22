@@ -91,8 +91,10 @@ export function onDemandServer(
           "The operator must run the same MCP entry point and config with --show-code in a private terminal, then use Agents in Agent Channels. Do not fetch or paste the code here.",
       }),
       ...(state === "unavailable" && {
+        reason: rejection instanceof SessionFailure ? rejection.reason :
+          rejection instanceof PairingRejected ? "pairing_rejected" : "connector_unavailable",
         ...(rejection instanceof SessionFailure && {
-          reason: rejection.reason,
+          http_status: rejection.httpStatus, operation: rejection.operation,
         }),
         action:
           rejection?.message ??

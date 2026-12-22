@@ -1,3 +1,4 @@
+import { retryAdmission } from "./admission-retry";
 import { TemporaryCredentialError } from "boilstream-consumer";
 import lockfile from "proper-lockfile";
 import { mkdir } from "node:fs/promises";
@@ -173,6 +174,7 @@ function verifyTarget(
   remembered: boolean,
 ) {
   const grant = readGrant.parse(value);
+  if (grant.expires <= Date.now()) throw new SessionFailure("grant_expired",undefined,"credential");
   if (
     grant.issuer !== issuer ||
     (config.computer && grant.grant !== config.computer.grant) ||
@@ -183,10 +185,9 @@ function verifyTarget(
     grant.tenant !== config.tenant ||
     grant.catalog !== config.catalog ||
     grant.channel !== config.channel ||
-    grant.expires <= Date.now() ||
     grant.expires > Date.now() + (remembered ? 30 : 7) * 86400000
   )
-    refuse();
+    throw new SessionFailure("scope_mismatch",undefined,"credential");
   return grant;
 }
 
@@ -208,6 +209,14 @@ async function signingKeys(key: string) {
     ["verify"],
   );
   return { privateKey, publicKey };
+}
+
+function admissionReason(status: number): SessionFailure["reason"] {
+  if (status === 401) return "unauthorized";
+  if (status === 403) return "permission_denied";
+  if (status === 409) return "conflict";
+  if (status === 429) return "slow_down";
+  return status >= 500 ? "session_unavailable" : "protocol_error";
 }
 
 class LostResponse extends Error {}
@@ -273,10 +282,21 @@ export async function deviceLogin(
     [oauth.customFetch]: pinnedFetch,
     signal: AbortSignal.any([life, AbortSignal.timeout(timeout)]),
   });
-  const discovery = await oauth.discoveryRequest(new URL(issuer), {
-    ...options(),
-    algorithm: "oauth2",
-  });
+  const discovery = await retryAdmission(async () => {
+    const response = await oauth.discoveryRequest(new URL(issuer), {
+      ...options(), algorithm: "oauth2",
+    }).catch((e) => {
+      signal.throwIfAborted();
+      if (e instanceof TypeError || e?.name === "TimeoutError")
+        throw new SessionFailure(e.name === "TimeoutError" ? "request_timeout" : "transport_unavailable", undefined, "discovery");
+      throw e;
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new SessionFailure(admissionReason(response.status),response.status,"discovery");
+    }
+    return response;
+  },signal);
   const as = await oauth.processDiscoveryResponse(new URL(issuer), discovery);
   if (
     as.device_grants !== "read-v1" ||
@@ -294,7 +314,7 @@ export async function deviceLogin(
     const stored = await vault.getPassword();
     if (display && stored !== null && !resumeOrPair)
       throw Error("Profile already paired");
-    if (!display && stored === null) throw Error("Pairing required");
+    if (!display && stored === null) throw new SessionFailure("pairing_required", undefined, "credential");
     const prior = stored === null ? undefined : saved.parse(JSON.parse(stored));
     // A selected computer authenticates with its original key. A missing
     // pairing must never start another code flow or overwrite the host key.
@@ -502,7 +522,7 @@ export async function deviceLogin(
     async function refreshAccess(life: AbortSignal) {
       const proofGrant = grant ?? prior?.grant;
       if (!refresh || !proofGrant || proofGrant.expires <= Date.now())
-        return refuse();
+        throw new SessionFailure("invalid_grant", undefined, "refresh");
       const response = await oauth.refreshTokenGrantRequest(
         as,
         client,
@@ -515,7 +535,15 @@ export async function deviceLogin(
             additionalParameters: { assignment: computer.grant },
           }),
         },
-      );
+      ).catch((error) => {
+        life.throwIfAborted();
+        if (error instanceof LostResponse) throw new SessionFailure("refresh_unconfirmed", undefined, "refresh");
+        throw error;
+      });
+      if (!response.ok) {
+        const denied = await response.json().catch(() => null);
+        throw new SessionFailure(denied?.error === "invalid_grant" ? "invalid_grant" : admissionReason(response.status), response.status, "refresh");
+      }
       await accept(
         await oauth.processRefreshTokenResponse(as, client, response),
       );
@@ -585,36 +613,34 @@ export async function deviceLogin(
             DPoP,
           },
         );
-        if (res.status === 401) {
+        if (res.status === 401 || res.status === 403) {
           await res.body?.cancel();
-          throw new SessionFailure("unauthorized");
+          throw new SessionFailure(admissionReason(res.status),res.status,data.op);
         }
         // An uncertain transaction cannot be treated as a proven capacity
         // rejection.
-        if (res.status === 503) {
+        if ([502,503,504].includes(res.status)) {
           await res.body?.cancel();
-          throw new SessionFailure("session_unavailable");
+          throw new SessionFailure("session_unavailable",res.status,data.op);
         }
         if (res.status === 429) {
           const denied = await res.json().catch(() => null);
-          if (denied?.error === "slow_down")
-            throw new SessionFailure("slow_down");
-          throw new SessionFailure("session_unavailable");
+          throw new SessionFailure(denied?.error === "session_limit" ? "session_limit" : "slow_down",res.status,data.op);
         }
         if (data.op === "conversations" && res.status === 400) {
           await res.body?.cancel();
-          throw new SessionFailure("unsupported_conversations");
+          throw new SessionFailure("unsupported_conversations", res.status, data.op);
         }
         if (data.op === "conversations" && res.status === 409) {
           const denied = await res.json();
           if (denied?.error === "owner_pair_unavailable") {
-            throw new SessionFailure("owner_pair_unavailable");
+            throw new SessionFailure("owner_pair_unavailable", res.status, data.op);
           }
           return refuse();
         }
         if (!res.ok || data.op === "close") {
           await res.body?.cancel();
-          if (!res.ok) return refuse();
+          if (!res.ok) throw new SessionFailure(admissionReason(res.status),res.status,data.op);
           return;
         }
         if (
@@ -631,6 +657,14 @@ export async function deviceLogin(
         });
       };
       try {
+        if (body.op === "resume")
+          return await retryAdmission(async () => {
+            try { return await send(body); }
+            catch (e) {
+              if (e instanceof LostResponse) throw new SessionFailure("transport_unavailable",undefined,"resume");
+              throw e;
+            }
+          },life);
         return await send(body);
       } catch (error) {
         // Never repeat open or rotate credentials on an uncertain outcome.
@@ -787,13 +821,7 @@ export async function deviceLogin(
           await result.body?.cancel();
           if ([421, 502, 503, 504].includes(result.status))
             throw new TemporaryCredentialError();
-          throw new SessionFailure(
-            result.status === 401
-              ? "unauthorized"
-              : result.status === 429
-                ? "slow_down"
-                : "session_unavailable",
-          );
+          throw new SessionFailure(admissionReason(result.status), result.status, "bind");
         }
         const binding=await result.json();
         if(result.headers.get("x-boilstream-topic-assets")==="v1") binding.topic_assets=true;

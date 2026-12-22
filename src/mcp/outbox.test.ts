@@ -97,16 +97,19 @@ it("distinguishes a setup refusal before writing from an ambiguous HTTP result a
   expect(await add(id(3), "before")).toMatchObject([
     { status: "not_sent", reason: "slow_down" },
   ]);
+  submit.mockRejectedValueOnce(new SessionFailure("permission_denied",403,"bind"));
+  expect(await add(id(3), "denied before send")).toMatchObject([{status:"not_sent",code:"permission_denied",http_status:403}]);
   submit.mockRejectedValueOnce(new BoundWriteFailure("http", 503));
   const result = await add(id(3), "after");
   expect(result).toMatchObject([
     {
       status: "unconfirmed",
       http_status: 503,
+      code: "upstream_unavailable",
       failure: "http",
       event_id: expect.any(String),
     },
   ]);
   expect(await add(id(3), "after")).toEqual(result);
-  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit).toHaveBeenCalledTimes(3);
 });

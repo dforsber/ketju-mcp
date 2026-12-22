@@ -662,14 +662,16 @@ it("replaces an expired cached binding before a new send with no timer", async (
 });
 
 it.each([
-  ["Producer binding expired", "binding_expired"],
-  ["Producer binding required", "binding_required"],
-  ["Message write not permitted", "message_write_denied"],
-  ["Topic access denied", "topic_denied"],
-  ["Message write not permitted: secret", undefined],
-  ["secret".repeat(900), undefined],
-])("reports only known owner write refusal reasons", async (message, expected) => {
-  const request = vi.fn(async () => Response.json({ error: message }, { status: 403 }));
+  [{ error: "Producer binding expired" }, "binding_expired"],
+  [{ error: "Producer binding required" }, "binding_required"],
+  [{ error: "Message write not permitted" }, "message_write_denied"],
+  [{ code: "message_write_denied" }, "message_write_denied"],
+  [{ error: "Topic access denied" }, "topic_denied"],
+  [{ error: "Message write not permitted: secret" }, undefined],
+  [{ code: "unrecognized-private-value" }, undefined],
+  [{ error: "secret".repeat(900) }, undefined],
+])("reports only known owner write refusal reasons", async (body, expected) => {
+  const request = vi.fn(async () => Response.json(body, { status: 403 }));
   const { send, close } = await open(async () => reply(), {
     producer: { owner: () => endpoint, bind: async () => write() },
     connection: fixtureConnection(request),

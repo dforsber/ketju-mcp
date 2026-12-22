@@ -952,6 +952,24 @@ it("resumes a retained session and posting decision without a second attach or o
     "session",
     "until",
   ]);
+  // A restarting owner can reject a saved resume temporarily. The retry
+  // signs the same session/acquisition again and never opens a second slot.
+  let failOnce = true;
+  const beforeRetry = calls.length;
+  const resumed = await deviceLogin(scope, vault, new AbortController().signal, undefined,
+    async (input, init) => {
+      if (String(input).endsWith("/auth/oauth/read-session") && JSON.parse(String(init?.body)).op === "resume" && failOnce) {
+        const requested=JSON.parse(String(init?.body));
+        expect(requested).toMatchObject({session,acquisition});
+        failOnce=false;
+        return new Response(null,{status:503});
+      }
+      return transport(input,init);
+    });
+  await resumed.acquire();
+  expect(failOnce).toBe(false);
+  expect(calls.slice(beforeRetry)).toEqual(["resume"]);
+  await resumed.dispose();
   const prior = calls.length;
   advertised = false;
   for (const [code, reason] of [
