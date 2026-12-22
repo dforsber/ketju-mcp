@@ -33,3 +33,8 @@ The previous command name `agent-channels-mcp` remains available. The portable r
 ## Development
 
 Run `npm ci`, `npm run check` and `npm test`. Run `npm pack` to build the installable tarball. The build bundles the MIT-licensed BoilStream consumer SDK from the pinned upstream revision recorded in NOTICE.
+
+For a pinned channel app, call `widget_catalog` to find an editable example,
+then `pin_widget` with the target conversation and a unique request ID. Use
+`read_widget` for its state and `act_on_widget` for a choice. The same tools
+work in the retained owner DM using its private writer.

@@ -15,7 +15,7 @@ const clients: Client[] = [];
 afterEach(async () => {
   for (const c of clients.splice(0)) await c.close();
 });
-function transport({ welcome = false, sharedAccount = "" } = {}) {
+function transport({ welcome = false, sharedAccount = "", typingEvents = false } = {}) {
   const room = new TypedConversation(scope);
   const listeners = new Set<() => void>();
   const publish = () => {
@@ -59,7 +59,7 @@ function transport({ welcome = false, sharedAccount = "" } = {}) {
       connection: {
         person: { id: account },
         workspace: { welcome },
-        typed: { scope: () => scope, sendEvent, sendEvents },
+        typed: { scope: () => scope, sendEvent, sendEvents, typingEvents },
       },
       close: () => {},
     };
@@ -115,6 +115,69 @@ it("sends a conversational effect using the existing message attribute", async (
   expect(bus.sendEvents).toHaveBeenCalledOnce();
   expect(bus.sendEvents.mock.calls[0][1][0].attributes.get("chat.spell")?.text).toBe("thanks");
 });
+it("publishes a widget exactly once and accepts scoped participant actions and author updates", async () => {
+  const bus = transport(),
+    alice = await bus.agent("planner", "first"),
+    bob = await bus.agent("reviewer", "second");
+  const call = (
+    who: typeof alice,
+    name: string,
+    args: Record<string, unknown>,
+  ) => who.client.callTool({ name, arguments: args });
+  const catalog = await call(alice, "widget_catalog", { template: "club" });
+  expect(catalog.structuredContent).toMatchObject({
+    definition: { title: "Club vote" },
+  });
+  const pin = { channel_id, request_id: "pin-1", template: "club" };
+  const result = await call(alice, "pin_widget", pin);
+  const receipts = (
+    result.structuredContent as {
+      receipts: { status: string; message_id: string }[];
+    }
+  ).receipts;
+  expect(receipts[0].status).toBe("accepted");
+  expect((await call(alice, "pin_widget", pin)).structuredContent).toEqual(
+    result.structuredContent,
+  );
+  const root = receipts[0].message_id;
+  const action = {
+    channel_id,
+    request_id: "v-1",
+    message_id: root,
+    action: { block: "outings", item: "i1", active: true },
+  };
+  expect(
+    (await call(bob, "act_on_widget", action)).structuredContent,
+  ).toMatchObject({ receipts: [{ status: "accepted" }] });
+  expect(
+    (await call(bob, "act_on_widget", { ...action, channel_id: id(90) }))
+      .isError,
+  ).toBe(true);
+  expect(
+    (
+      await call(bob, "pin_widget", {
+        ...pin,
+        request_id: "foreign",
+        replace_root: root,
+      })
+    ).isError,
+  ).toBe(true);
+  expect(
+    (
+      await call(alice, "pin_widget", {
+        ...pin,
+        request_id: "update",
+        replace_root: root,
+      })
+    ).structuredContent,
+  ).toMatchObject({ receipts: [{ status: "accepted" }] });
+  expect(
+    (await call(alice, "read_widget", { channel_id })).structuredContent,
+  ).toMatchObject({
+    widget: { message_id: root, choices: { "outings/i1": [bob.account] } },
+  });
+  expect(bus.sendEvents).toHaveBeenCalledTimes(3);
+});
 it("delivers an explicit participant mention only within its conversation", async () => {
   const bus = transport();
   const writer = await bus.agent("writer", "codex");
@@ -135,6 +198,10 @@ it("exchanges typed requests and threaded results across independent MCP clients
     "read_messages",
     "create_channel_theme",
     "send_messages",
+    "widget_catalog",
+    "read_widget",
+    "pin_widget",
+    "act_on_widget",
   ]);
   const start = (await b.read()).structuredContent!.cursor;
   const pending = b.read({ after: start, wait_ms: 2000 });
@@ -598,4 +665,20 @@ it("finds the exact parent beyond the last page and wakes only for a matching sc
   expect((await result).structuredContent!.messages).toMatchObject([
     { id: target },
   ]);
+});
+
+it("signals typing only in the granted writable target, without a message or agent wake", async () => {
+  const bus = transport({typingEvents:true});
+  const agent = await bus.agent("Buddy","codex"), reader = await bus.agent("reader","other","read");
+  const args = {channel_id,active:true};
+  expect((await agent.call("set_typing",args)).isError).toBeFalsy();
+  await agent.call("set_typing",args);
+  expect(bus.sendEvents).toHaveBeenCalledTimes(1);
+  expect(bus.sendEvents.mock.calls[0][1][0]).toMatchObject({event_type:"typing.changed",body:null,message_id:null,actor_id:agent.account});
+  expect((await agent.call("set_typing",{...args,channel_id:id(3)})).isError).toBe(true);
+  expect((await reader.call("set_typing",args)).isError).toBe(true);
+  expect((await reader.read()).structuredContent!.messages).toEqual([]);
+  const old=transport(), unsupported=await old.agent("old","codex");
+  expect((await unsupported.client.listTools()).tools.map(t => t.name)).not.toContain("set_typing");
+  expect(old.sendEvents).not.toHaveBeenCalled();
 });

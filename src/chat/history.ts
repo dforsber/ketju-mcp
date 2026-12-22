@@ -59,6 +59,7 @@ export class TypedHistory extends SnapshotHistory<
   Message,
   TypedConversation
 > {
+  get widgetRows(){return this.active.snapshotRows();}
   private resident?: Usage;
   // A live echo alone does not establish that DuckDB has saved a message.
   private pageIds?: Set<string>;

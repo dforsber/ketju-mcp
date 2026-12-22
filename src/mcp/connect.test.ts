@@ -409,6 +409,10 @@ it.each([true, false])(
         "send_owner_dm",
         "posting_permission",
         "send_messages",
+        "widget_catalog",
+        "read_widget",
+        "pin_widget",
+        "act_on_widget",
       ]);
       expect((await request()).isError).toBe(true);
       expect((await send()).isError).toBe(true);

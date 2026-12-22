@@ -57,6 +57,10 @@ type Factory = (
   options: SubscriptionOptions,
 ) => { run(): Promise<void>; close(): void };
 export class ChatClient {
+  widgetHistory(id: string) {
+    const history = this.histories.get(id);
+    return history instanceof TypedHistory ? history : undefined;
+  }
   readonly sessionId = crypto.randomUUID();
   private state: State;
   private listeners = new Set<() => void>();

@@ -1,3 +1,6 @@
+import { prepareOwnerMessage } from "./owner-message";
+import {widgetGallery} from "../widgets/gallery";
+import {widgetDefinition, widgetBody, widgetAction, readWidget, widgetBoard} from "../widgets/protocol";
 import { typingTool } from "./typing-tool";
 import { richFields, richBody, existingImage, imageRefs } from "./rich-message";
 import type { Conversations } from "./conversations";
@@ -252,6 +255,10 @@ class Inbox {
 // Publish the read schemas once. An idle tool has no credential, client or
 // login callback. Only an explicit connect_agent can install the handlers.
 type ReaderHandlers = {
+  widgetState?: (channel:string)=>ReturnType<typeof widgetBoard>;
+  writeWidget?: (channel:string, requestId:string, body:string, parent:string | undefined, signal:AbortSignal)=>ReturnType<typeof guarded>;
+  ownedWidget?: (channel:string, root:string)=>boolean;
+  widgetRoot?: (channel: string, root: string) => ReturnType<typeof readWidget>;
   send?: (
     input: z.infer<typeof send>,
     extra: { signal: AbortSignal },
@@ -526,7 +533,7 @@ export function agentServer(
         return deliver(page());
       }),
   };
-  if (readOnly) return server;
+  if (readOnly && !conversations) return server;
   let stamp = 0n;
   let waitingForConsent = false;
   const enqueue = async (
@@ -618,11 +625,63 @@ export function agentServer(
       });
     });
   };
-  prepareBatchTools(server);
-  readers.current.send = async ({ channel_id, messages }, { signal }) =>
-    guarded(async () => ({
-      receipts: await enqueue(channel_id, messages, signal),
-    }));
+  if (readOnly) prepareWidgetTools(server);
+  else prepareBatchTools(server);
+  const widgetState = (channel: string) => {
+    const view = current(channel);
+    return widgetBoard(
+      client.widgetHistory?.(channel)?.widgetRows ?? view.messages,
+      channel,
+    );
+  };
+  readers.current.widgetState = widgetState;
+  readers.current.ownedWidget = (channel, root) => {
+    const pin = widgetState(channel)?.root;
+    return pin?.message_id === root && pin.sender_id === actor;
+  };
+  readers.current.widgetRoot = (channel, root) => {
+    const board = widgetState(channel);
+    return board?.root.message_id === root ? board.spec : undefined;
+  };
+  readers.current.writeWidget = (channel, requestId, body, parent, signal) =>
+    guarded(async () => {
+      current(channel);
+      if (conversations?.owner()?.channel === channel) {
+        const send = prepareOwnerMessage(server).send;
+        if (!send) throw new Refused("Owner DM writer unavailable.");
+        return {
+          receipts: await send(
+            {
+              request_id: requestId,
+              body,
+              widgetChannel: channel,
+              widgetParent: parent,
+            },
+            signal,
+          ),
+        };
+      }
+      return {
+        receipts: await enqueue(
+          channel,
+          [
+            {
+              request_id: requestId,
+              kind: "message",
+              body,
+              format: "plain",
+              reply_to: parent,
+            },
+          ],
+          signal,
+        ),
+      };
+    });
+  if (!readOnly)
+    readers.current.send = async ({ channel_id, messages }, { signal }) =>
+      guarded(async () => ({
+        receipts: await enqueue(channel_id, messages, signal),
+      }));
   return server;
 }
 
@@ -648,5 +707,178 @@ export function prepareBatchTools(server: McpServer) {
         );
       }),
   );
+  prepareWidgetTools(server);
   batchTools.add(server);
+}
+const widgetTools = new WeakSet<McpServer>();
+function prepareWidgetTools(server: McpServer) {
+  if (widgetTools.has(server)) return;
+  widgetTools.add(server);
+  const readers = prepareReaderTools(server);
+  server.registerTool(
+    "widget_catalog",
+    {
+      description:
+        "List channel app templates, or get one complete editable definition. Blocks combine tasks, ranked votes, MP3/video playlists, calendars, voluntary meeting points and a two-player game. A channel can show one pin at a time.",
+      inputSchema: z.strictObject({ template: z.string().max(48).optional() }),
+      annotations: { readOnlyHint: true },
+    },
+    ({ template }) =>
+      guarded(async () => {
+        const examples = widgetGallery();
+        if (!template)
+          return {
+            templates: Object.entries(examples).map(([id, w]) => ({
+              id,
+              title: w.title,
+              blocks: w.blocks.map((b) => b.type),
+            })),
+          };
+        if (!Object.hasOwn(examples, template))
+          throw new Refused("Unknown template. List widget_catalog first.");
+        return { definition: examples[template] };
+      }),
+  );
+  server.registerTool(
+    "read_widget",
+    {
+      description:
+        "Read the current pin and shared choices in the assigned conversation. Empty means no pin in available history.",
+      inputSchema: z.strictObject({ channel_id: id }),
+      annotations: { readOnlyHint: true },
+    },
+    ({ channel_id }) =>
+      guarded(async () => {
+        if (!readers.current?.widgetState)
+          throw new Refused("Widget reader unavailable.");
+        const board = readers.current.widgetState(channel_id);
+        return {
+          widget: board
+            ? {
+                message_id: board.root.message_id,
+                definition: board.spec,
+                choices: Object.fromEntries(
+                  [...board.values].map(([key, voters]) => [key, [...voters]]),
+                ),
+                games: Object.fromEntries(
+                  [...board.played].map(([key, g]) => [
+                    key,
+                    {
+                      cells: Object.fromEntries(g.cells),
+                      players: g.players,
+                      winner: g.winner,
+                    },
+                  ]),
+                ),
+                locations: Object.fromEntries(
+                  [...board.locations].map(([key, points]) => [
+                    key,
+                    Object.fromEntries(points),
+                  ]),
+                ),
+              }
+            : null,
+        };
+      }),
+  );
+  server.registerTool(
+    "pin_widget",
+    {
+      description:
+        "Pin an interactive app in this exact writable conversation. Use widget_catalog to choose a template, or supply a validated definition with stable block/item IDs. A new root replaces the displayed pin. To update your own existing app while keeping choices on stable item IDs, pass replace_root. Optional layout supports simple HTML, isolated SVG, button data-action='block/item' and output data-count='block/item'. Share only information intended for every member. A verified receipt contains message_id for interactions. Do not retry an uncertain write.",
+      inputSchema: z.strictObject({
+        channel_id: id,
+        request_id: label,
+        template: z.string().max(48).optional(),
+        definition: widgetDefinition.optional(),
+        replace_root: id.optional(),
+      }),
+      annotations: { readOnlyHint: false },
+    },
+    async (
+      { channel_id, request_id, template, definition, replace_root },
+      extra,
+    ) => {
+      const send = readers.current?.writeWidget;
+      const examples = widgetGallery();
+      const spec =
+        definition ??
+        (template && Object.hasOwn(examples, template)
+          ? examples[template]
+          : undefined);
+      if (!send || !spec || !!template === !!definition)
+        return guarded(async () => {
+          throw new Refused(
+            "Connect and supply exactly one valid template or definition.",
+          );
+        });
+      let body: string;
+      let owned = false;
+      try {
+        owned =
+          !!replace_root &&
+          !!readers.current?.ownedWidget?.(channel_id, replace_root);
+      } catch {
+        /* Unavailable scope. */
+      }
+      if (replace_root && !owned)
+        return guarded(async () => {
+          throw new Refused(
+            "Only the widget author can update its original root.",
+          );
+        });
+      try {
+        body = widgetBody(replace_root ? { definition: spec } : spec);
+      } catch {
+        return guarded(async () => {
+          throw new Refused("Widget exceeds 4000 characters.");
+        });
+      }
+      return send(channel_id, request_id, body, replace_root, extra.signal);
+    },
+  );
+  server.registerTool(
+    "act_on_widget",
+    {
+      description:
+        "Set your own choice in a pinned app. Use its root message ID and exact block/item IDs. active=true selects, false withdraws. Game moves can only select. No automatic replay.",
+      inputSchema: z.strictObject({
+        channel_id: id,
+        request_id: label,
+        message_id: id,
+        action: widgetAction,
+      }),
+      annotations: { readOnlyHint: false },
+    },
+    async ({ channel_id, request_id, message_id, action }, extra) => {
+      const slot = readers.current;
+      let definition;
+      try {
+        definition = slot?.widgetRoot?.(channel_id, message_id);
+      } catch {
+        /* Fail closed. */
+      }
+      if (
+        !slot?.writeWidget ||
+        !definition ||
+        !("blocks" in definition) ||
+        !definition.blocks.some(
+          (b) =>
+            b.id === action.block && b.items.some((i) => i.id === action.item),
+        )
+      )
+        return guarded(async () => {
+          throw new Refused(
+            "Writable widget or item unavailable in this conversation.",
+          );
+        });
+      return slot.writeWidget(
+        channel_id,
+        request_id,
+        widgetBody(action),
+        message_id,
+        extra.signal,
+      );
+    },
+  );
 }

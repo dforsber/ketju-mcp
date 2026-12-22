@@ -819,7 +819,9 @@ export async function deviceLogin(
         );
         if (!result.ok || result.redirected) {
           await result.body?.cancel();
-          if ([421, 502, 503, 504].includes(result.status))
+          if ([502, 503, 504].includes(result.status) && !result.redirected)
+            throw new SessionFailure("transport_unavailable", result.status, "bind");
+          if (result.status === 421)
             throw new TemporaryCredentialError();
           throw new SessionFailure(admissionReason(result.status), result.status, "bind");
         }

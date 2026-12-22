@@ -32,7 +32,7 @@ type Slot = {
     signal: AbortSignal,
   ) => Promise<string>;
   send?: (
-    message: z.infer<typeof input>,
+    message: z.infer<typeof input> & { widgetChannel?: string; widgetParent?: string },
     signal: AbortSignal,
   ) => ReturnType<Outbox["enqueue"]>;
 };
@@ -185,6 +185,8 @@ export function attachOwnerMessage(
             : status,
       };
     }
+    if (events.some(e => e.channel_id && e.channel_id !== target.channel))
+      return { reason: "owner_pair_unavailable" };
     const active = () => valid() && conversations.owner() === target;
     const encode = (channel: string) =>
       encodeChatEvents(
@@ -207,6 +209,8 @@ export function attachOwnerMessage(
   let stamp = 0n;
   slot.send = (message, signal) => {
     if (!valid()) throw Error();
+    if (message.widgetChannel && conversations.owner()?.channel !== message.widgetChannel)
+      throw Error("Owner conversation changed");
     return outbox.enqueue(
       grant.owner,
       grant,
@@ -241,6 +245,7 @@ export function attachOwnerMessage(
           logical_clock: 1n,
           occurred_at: stamp,
           ...richBody(message, "plain"),
+          ...(message.widgetChannel && {channel_id:message.widgetChannel, thread_root_id:message.widgetParent ?? null, reply_to_id:message.widgetParent ?? null}),
           attachments: (() => {
             if (!message.image_id) return [];
             const channel = conversations.owner()?.channel;

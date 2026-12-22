@@ -1,4 +1,6 @@
 import type { Http2Connection } from "boilstream-consumer/native";
+import { TemporaryCredentialError } from "boilstream-consumer";
+import { retryAdmission } from "./admission-retry";
 import { z } from "zod";
 import {
   BoundWriteFailure,
@@ -27,7 +29,7 @@ export type DestinationLookup = () => Destination | undefined;
 export type AccessMode =
   "live" | "conversations" | "owner_send" | (() => string | undefined);
 const receipt = z.strictObject({
-  topic_assets:z.literal(true).optional(),
+  topic_assets: z.literal(true).optional(),
   grant: z.string().uuid(),
   session: z.string().uuid(),
   owner: z.string().uuid(),
@@ -93,36 +95,49 @@ export function boundAccess(
     const connection = connect(origin);
     if (binding && binding.connection === connection && current(binding))
       return binding;
-    const ready = authority
-      .bind(
-        connection,
-        session,
-        request
-          ? { op: "post", request }
-          : operation === "owner_send"
-            ? { op: "owner_send" }
-            : { op: "live", conversations: operation === "conversations" },
-        AbortSignal.any([signal, AbortSignal.timeout(10000)]),
-      )
-      .then((raw) => {
-        const b = receipt.parse(raw);
+    const op: Operation = request
+      ? { op: "post", request }
+      : operation === "owner_send"
+        ? { op: "owner_send" }
+        : { op: "live", conversations: operation === "conversations" };
+    const setupSignal = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
+    const ready = retryAdmission(
+      async () => {
         if (
-          b.operation !== (writable ? "ingest" : "live") ||
-          b.session !== session ||
-          new Set(b.live.map((x) => x.topic)).size !== b.live.length ||
-          new Set(b.live.map((x) => x.channel)).size !== b.live.length ||
-          b.channel !== target.channel ||
-          b.topic !== target.topic ||
-          b.until <= Date.now() ||
-          b.until > grant.expires ||
-          (["grant", "catalog", "tenant", "persona", "owner"] as const).some(
-            (k) => b[k] !== grant[k],
-          )
+          destination() !== target ||
+          approval?.() !== request ||
+          authority.owner() !== origin ||
+          Date.now() >= grant.expires ||
+          connect(origin) !== connection
         )
           throw new SessionFailure("session_unavailable");
-        next.until = b.until;
-        return b;
-      });
+        return authority.bind(connection, session, op, setupSignal);
+      },
+      setupSignal,
+      undefined,
+      (error) =>
+        error instanceof SessionFailure &&
+        error.operation === "bind" &&
+        [502, 503, 504].includes(error.httpStatus ?? 0),
+    ).then((raw) => {
+      const b = receipt.parse(raw);
+      if (
+        b.operation !== (writable ? "ingest" : "live") ||
+        b.session !== session ||
+        new Set(b.live.map((x) => x.topic)).size !== b.live.length ||
+        new Set(b.live.map((x) => x.channel)).size !== b.live.length ||
+        b.channel !== target.channel ||
+        b.topic !== target.topic ||
+        b.until <= Date.now() ||
+        b.until > grant.expires ||
+        (["grant", "catalog", "tenant", "persona", "owner"] as const).some(
+          (k) => b[k] !== grant[k],
+        )
+      )
+        throw new SessionFailure("session_unavailable");
+      next.until = b.until;
+      return b;
+    });
     const next = { connection, target, request, ready, until: grant.expires };
     binding = next;
     void ready.catch(() => {
@@ -136,7 +151,14 @@ export function boundAccess(
         if (unauthorized || dial.aborted)
           throw new SessionFailure("session_unavailable");
         const bound = setup();
-        const proof = await bound.ready;
+        const proof = await bound.ready.catch((error) => {
+          if (
+            error instanceof SessionFailure &&
+            error.reason === "transport_unavailable"
+          )
+            throw new TemporaryCredentialError();
+          throw error;
+        });
         const row = proof.live.find(
           (r) => r.channel === scope.channel && r.topic === scope.topic,
         );
@@ -161,19 +183,38 @@ export function boundAccess(
       }
     },
     async assetControl(signal: AbortSignal) {
-      if(!writable)throw new SessionFailure("session_unavailable");
-      const bound=setup(), proof=await bound.ready;
-      if(!proof.topic_assets || proof.operation!=="ingest")throw Error("Server has no bound asset grant");
-      const active=()=>current(bound) && Date.now()<bound.until && !signal.aborted;
-      const control=async(operation:Record<string,unknown>)=>{
-        if(!active())throw new SessionFailure("session_unavailable");
-        const response=await bound.connection.fetch(bound.connection.origin+"/h2/assets", {method:"POST",
-          headers:{"content-type":"application/json","x-boilstream-session":session,"x-boilstream-topic":String(bound.target.topic)},
-          body:JSON.stringify(operation),signal,credentials:"omit",redirect:"error",cache:"no-store"});
-        if(!response.ok || response.redirected){await response.body?.cancel();throw Error("Asset operation unconfirmed")}
+      if (!writable) throw new SessionFailure("session_unavailable");
+      const bound = setup(),
+        proof = await bound.ready;
+      if (!proof.topic_assets || proof.operation !== "ingest")
+        throw Error("Server has no bound asset grant");
+      const active = () =>
+        current(bound) && Date.now() < bound.until && !signal.aborted;
+      const control = async (operation: Record<string, unknown>) => {
+        if (!active()) throw new SessionFailure("session_unavailable");
+        const response = await bound.connection.fetch(
+          bound.connection.origin + "/h2/assets",
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-boilstream-session": session,
+              "x-boilstream-topic": String(bound.target.topic),
+            },
+            body: JSON.stringify(operation),
+            signal,
+            credentials: "omit",
+            redirect: "error",
+            cache: "no-store",
+          },
+        );
+        if (!response.ok || response.redirected) {
+          await response.body?.cancel();
+          throw Error("Asset operation unconfirmed");
+        }
         return response.json();
       };
-      return {control,active};
+      return { control, active };
     },
     async send(input: ArrowWrite) {
       if (!writable) throw new SessionFailure("session_unavailable");
@@ -205,8 +246,8 @@ export function boundAccess(
           },
         );
       } catch (error) {
-        // Only a future independent send can establish a new binding.
-        // No replay, no application-wide disconnect and no rebind on load.
+        // An explicit binding miss repairs only this writer. Sibling failures
+        // share its replacement. Never pass message bytes into recovery.
         if (
           error instanceof BoundWriteFailure &&
           error.failure === "http" &&
@@ -214,8 +255,16 @@ export function boundAccess(
             error.status === 403 ||
             error.status === 421) &&
           binding === bound
-        )
+        ) {
           binding = undefined;
+          if (error.denial === "binding_required" && authorized(bound)) {
+            try {
+              setup();
+            } catch {
+              // Later independent requests can still establish a binding.
+            }
+          }
+        }
         throw error;
       }
     },

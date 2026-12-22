@@ -277,6 +277,56 @@ async function open(
   return { source, auth, list, read, call, send, close, delivered };
 }
 
+it("pins and reads a private widget with a read-only primary and no public fallback", async () => {
+  const { call, close, delivered, list } = await open(async () => reply());
+  try {
+    await vi.waitFor(async () =>
+      expect(await list()).toMatchObject({
+        conversations: expect.arrayContaining([
+          expect.objectContaining({ id: dm, ready: true }),
+        ]),
+      }),
+    );
+    const pin = {
+      channel_id: dm,
+      request_id: "private-widget",
+      template: "club",
+    };
+    const sent = await call("pin_widget", pin);
+    expect(sent.structuredContent).toMatchObject({
+      receipts: [{ status: "accepted" }],
+    });
+    const message_id = delivered.mock.calls[0][0][0].message_id;
+    await vi.waitFor(async () =>
+      expect(
+        (await call("read_widget", { channel_id: dm })).structuredContent,
+      ).toMatchObject({ widget: { message_id } }),
+    );
+    const action = { block: "outings", item: "i1", active: true };
+    expect(
+      (
+        await call("act_on_widget", {
+          channel_id: dm,
+          request_id: "widget-choice",
+          message_id,
+          action,
+        })
+      ).structuredContent,
+    ).toMatchObject({ receipts: [{ status: "accepted" }] });
+    expect(
+      (await call("pin_widget", { ...pin, channel_id: grant.channel })).isError,
+    ).toBe(true);
+    expect(
+      (await call("pin_widget", { ...pin, channel_id: general })).isError,
+    ).toBe(true);
+    expect(
+      delivered.mock.calls.map(([events]) => events[0].channel_id),
+    ).toEqual([dm, dm]);
+    expect(delivered.mock.calls[1][0][0].thread_root_id).toBe(message_id);
+  } finally {
+    await close();
+  }
+});
 it("leaves ambiguous pair access unavailable without a provisioning request", async () => {
   const { auth, list, send, call, close } = await open(
     async () => reply(),
@@ -684,6 +734,72 @@ it.each([
     expect(JSON.stringify(result)).not.toContain("secret");
     expect(request).toHaveBeenCalledOnce();
   } finally { await close(); }
+});
+
+it("repairs a refused private binding and never replays the DM", async () => {
+  const bind = vi.fn(async () => write());
+  const ids: string[] = [];
+  const connection = fixtureConnection(async (_, init) => {
+    const headers = new Headers(init?.headers);
+    expect(headers.get("x-boilstream-topic")).toBe("2");
+    const request_id = headers.get("x-boilstream-request-id")!;
+    ids.push(request_id);
+    if (ids.length === 1) return Response.json({code: "binding_required"}, {status: 403});
+    return Response.json({status: "success", rows: 1, request_id, owner_instance: id(300), remaining_ms: 10});
+  });
+  const {send, close} = await open(async () => reply(), {producer: {owner: () => endpoint, bind}, connection});
+  try {
+    const first = await send("original");
+    expect(first.structuredContent).toMatchObject({receipt: {status: "unconfirmed", denial: "binding_required"}});
+    await vi.waitFor(() => expect(bind).toHaveBeenCalledTimes(2));
+    expect((await send("original")).structuredContent).toEqual(first.structuredContent);
+    expect(ids).toHaveLength(1);
+    expect((await send("another")).structuredContent).toMatchObject({receipt: {status: "accepted"}});
+    expect(new Set(ids).size).toBe(2);
+    expect(bind).toHaveBeenCalledTimes(2);
+  } finally { await close(); }
+});
+
+it("shares temporary setup retries before dispatching independent private writes", async () => {
+  const signal = new AbortController().signal;
+  const target = rows()[1];
+  const auth = fixtureAuthority(grant);
+  auth.bind
+    .mockRejectedValueOnce(
+      new SessionFailure("transport_unavailable", 503, "bind"),
+    )
+    .mockResolvedValue(write());
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) =>
+    Response.json({
+      status: "success",
+      rows: 1,
+      request_id: new Headers(init?.headers).get("x-boilstream-request-id"),
+      owner_instance: id(300),
+      remaining_ms: 10,
+    }),
+  );
+  const access = boundAccess(
+    grant,
+    session,
+    auth,
+    fixtureConnection(fetch),
+    signal,
+    () => target,
+    "owner_send",
+  );
+  const sends = [1, 2].map((n) =>
+    access.send({
+      signal,
+      active: () => true,
+      requestId: id(n),
+      rows: 1,
+      bytes: new Uint8Array([n]),
+    }),
+  );
+  expect(fetch).not.toHaveBeenCalled();
+  await expect(Promise.all(sends)).resolves.toEqual([true, true]);
+  expect(auth.bind).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it.each([401, 403, 421, 429, 503, 200, 0])(
