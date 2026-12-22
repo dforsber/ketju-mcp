@@ -156,16 +156,16 @@ export function prepareOwnerActivity(
         !valid() ||
         lifetime.aborted ||
         (subscribed && subscribed !== target.channel)
-      )
+      ) {
+        const status = conversations.status();
+        const reason = valid() && !lifetime.aborted && status !== "ready" && status !== "discovering"
+          ? status : "session_unavailable";
         return {
           isError: true,
-          content: [
-            {
-              type: "text" as const,
-              text: "Owner DM unavailable on this session.",
-            },
-          ],
+          structuredContent: { reason },
+          content: [{ type: "text" as const, text: "Owner DM unavailable on this session." }],
         };
+      }
       if (!subscribed) {
         const current = () =>
           valid() && !lifetime.aborted && conversations.owner() === target;

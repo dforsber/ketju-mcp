@@ -278,7 +278,7 @@ async function open(
 }
 
 it("leaves ambiguous pair access unavailable without a provisioning request", async () => {
-  const { auth, list, send, close } = await open(
+  const { auth, list, send, call, close } = await open(
     async () => reply(),
     undefined,
     "unavailable",
@@ -290,6 +290,9 @@ it("leaves ambiguous pair access unavailable without a provisioning request", as
         conversations: [{ ready: true, role: "primary" }],
       }),
     );
+    expect(await call("open_owner_activity")).toMatchObject({
+      isError: true, structuredContent: { reason: "owner_pair_unavailable" },
+    });
     expect((await send("refused")).structuredContent).toMatchObject({
       receipt: { status: "not_sent" },
     });
