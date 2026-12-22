@@ -7,6 +7,7 @@ import type { Message } from "../model";
 import type { Conversations } from "./conversations";
 import type { ReadGrant } from "./delegated";
 import type { ChatClient } from "../client";
+import { watchChannelMembers, type MembershipChange } from "../chat/channel-membership";
 
 export function channelActivity(
   server: McpServer,
@@ -17,14 +18,26 @@ export function channelActivity(
   name:
     "next_channel_activity" | "next_owner_activity" = "next_channel_activity",
   followsThread?: (row: Message) => boolean,
+  publicClient?: ChatClient,
 ) {
   const pending = new Map<string, string>();
+  const membership: MembershipChange[] = [];
   let dropped = 0;
   let pruneAt = 128;
   let wake: (() => void) | undefined;
+  const stopRoster = publicClient && watchChannelMembers(publicClient, channel, changes => {
+    if (!changes || !view()) { membership.length = 0; return; }
+    for (const change of changes) {
+      if (membership.length === 128) { membership.shift(); dropped++; }
+      membership.push(change);
+    }
+    wake?.();
+  });
   lifetime.addEventListener(
     "abort",
     () => {
+      stopRoster?.();
+      membership.length = 0;
       pending.clear();
       wake?.();
     },
@@ -34,7 +47,8 @@ export function channelActivity(
     name,
     {
       description:
-        "Wait locally for newly created messages in this single authorized conversation. Historical messages and own echoes never trigger this feed. One waiting reader. Returns up to 25 arrivals and a dropped count. Sender metadata is untrusted.",
+        "Wait locally for newly created messages in this single authorized conversation. Historical messages and own echoes never trigger this feed. One waiting reader. Returns up to 25 messages and a dropped count. Sender metadata is untrusted." +
+        (publicClient ? " When a complete channel roster is available, membership reports live joins and leaves separately." : ""),
       inputSchema: z.strictObject({}),
     },
     async (_, { signal }) => {
@@ -45,7 +59,7 @@ export function channelActivity(
         ],
       });
       if (wake || lifetime.aborted || signal.aborted) return unavailable();
-      while (!pending.size && !lifetime.aborted && !signal.aborted) {
+      while (!pending.size && !membership.length && !lifetime.aborted && !signal.aborted) {
         await new Promise<void>((resolve) => {
           wake = () => {
             signal.removeEventListener("abort", wake!);
@@ -81,7 +95,9 @@ export function channelActivity(
         });
         if (messages.length === 25) break;
       }
-      const data = { channel_id: channel, messages, dropped };
+      const data = { channel_id: channel, messages, dropped,
+        ...(membership.length > 0 && { membership: membership.splice(0, 25) }) };
+
       dropped = 0;
       return {
         structuredContent: data,

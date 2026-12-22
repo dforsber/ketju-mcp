@@ -240,6 +240,7 @@ export function attachMentions(
       signal,
       "next_channel_activity",
       threads.follows,
+      client,
     );
     const off = client.onArrival((row) => {
       if (valid() && row.sender_id !== grant.persona) arrive(row);
