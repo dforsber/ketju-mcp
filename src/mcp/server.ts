@@ -323,6 +323,7 @@ export function agentServer(
     | "delegated-read"
     | {
         canPost: () => boolean;
+        repliesOnly?: () => boolean;
         restoring?: () => Promise<void> | undefined;
         restoreForSend?: () => Promise<void> | undefined;
       } = "standard",
@@ -469,6 +470,8 @@ export function agentServer(
             ...(typeof mode === "object" &&
               grants.has(v.channel.id) &&
               mode.restoring?.() && { checking_posting: true }),
+            ...(typeof mode === "object" && grants.has(v.channel.id) && mode.repliesOnly?.() &&
+              { posting_mode: "reply" }),
             can_send:
               permitted() &&
               grants.get(v.channel.id) === "write" &&
@@ -573,6 +576,8 @@ export function agentServer(
         throw new Refused("Conversation changed.");
     }
     const view = writable(key);
+    if (typeof mode === "object" && mode.repliesOnly?.() && messages.some(m => !m.reply_to || m.image_id))
+      throw new Refused("This assignment requires a text reply to a message in this channel.");
     return outbox.enqueue(key, generation, messages, signal, (input) => {
       // Explicit recipients must already be visible in this conversation.
       const explicit = input.mention_ids ?? [];
@@ -630,7 +635,7 @@ export function agentServer(
         )])].slice(0, limits.mentions),
         attributes,
         reply_to_id: parent?.message_id ?? null,
-        thread_root_id: parent ? parent.reply_to || parent.message_id : null,
+        thread_root_id: parent ? parent.source?.thread_root_id || parent.reply_to || parent.message_id : null,
       });
     });
   };

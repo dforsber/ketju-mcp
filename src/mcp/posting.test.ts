@@ -57,6 +57,18 @@ it("freezes the approved request without renewal and expires locally", async () 
   expect((await gate.control("request")).status).toBe("expired");
   expect(invoke).toHaveBeenCalledTimes(2);
 });
+it("keeps a reply-only approval limited to replies throughout the session", async () => {
+  const {gate, pending, set, approve} = setup();
+  set({...pending, posting_mode: "reply"});
+  expect(await gate.control("request")).toMatchObject({posting_mode: "reply"});
+  approve({posting_mode: "reply"});
+  await gate.control("status");
+  expect(gate.allowed() && gate.repliesOnly()).toBe(true);
+  approve();
+  await expect(gate.control("status")).rejects.toThrow();
+  expect(gate.allowed()).toBe(false);
+});
+
 it("checks session, request, frozen deadlines and unexpected credentials and discards malformed grants", async () => {
   for (const change of [
     { session: id(4) },

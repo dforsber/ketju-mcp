@@ -22,13 +22,13 @@ const client: oauth.Client = { client_id: "agent-channels-mcp" };
 const scope = "stream.read";
 const identity = z.string().regex(/^[a-z][a-z0-9_-]{0,30}$/);
 export { deviceConfig, type DeviceConfig } from "../account/machine-config";
-import { machineChannel, type DeviceConfig } from "../account/machine-config";
+import { legacyMachineChannel, machineChannel, type DeviceConfig } from "../account/machine-config";
 
 export class PairingRejected extends Error {
   constructor(reason: "channel" | "request") {
     super(
       reason === "channel"
-        ? "Built-in channels such as #general and #random cannot pair. Save a new profile for a dedicated public channel with agent access enabled by its workspace owner."
+        ? "This server does not support this channel assignment. Select a channel enabled by the workspace owner."
         : "Helsinki rejected the pairing request before issuing a code. Check the profile and ask the workspace owner to verify agent read access for this channel before retrying.",
     );
   }
@@ -298,6 +298,8 @@ export async function deviceLogin(
     return response;
   },signal);
   const as = await oauth.processDiscoveryResponse(new URL(issuer), discovery);
+  if (as.device_room_policies !== "assignment-v1" && !legacyMachineChannel.safeParse(config.channel).success)
+    throw new PairingRejected("channel");
   if (
     as.device_grants !== "read-v1" ||
     as.device_session !== "retained-v1" ||

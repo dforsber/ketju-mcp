@@ -45,10 +45,10 @@ const grant = {
   expires: Date.now() + 3600000,
 } as const;
 
-it("explains an old starter profile without attempting to attach", async () => {
+it("rejects a missing room ID before attempting to attach", async () => {
   const attach = vi.fn();
   const entry = onDemandServer(
-    { ...config, channel: channel.replace("-4000-", "-8000-") },
+    { ...config, channel: "00000000-0000-0000-0000-000000000000" },
     new AbortController(),
     attach,
   );
@@ -60,7 +60,7 @@ it("explains an old starter profile without attempting to attach", async () => {
       const result = await host.callTool({ name, arguments: {} });
       expect(result.structuredContent).toMatchObject({
         state: "unavailable",
-        action: expect.stringContaining("#general"),
+        action: expect.stringContaining("channel assignment"),
       });
     }
     expect(attach).not.toHaveBeenCalled();

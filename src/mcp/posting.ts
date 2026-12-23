@@ -12,6 +12,7 @@ export type PostAuthority = (
 ) => Promise<unknown>;
 const timestamp = z.number().int().safe().positive();
 const response = z.strictObject({
+  posting_mode: z.literal("reply").optional(),
   request: z.string().uuid(),
   session: z.string().uuid(),
   status: z.enum([
@@ -62,6 +63,7 @@ export function sessionPosting(
     { once: true },
   );
   const visible = (item: State) => ({
+    ...(item.posting_mode && { posting_mode: item.posting_mode }),
     reference: request.slice(0, 8).toUpperCase(),
     status:
       (item.status === "approved" && Date.now() >= item.expires) ||
@@ -151,6 +153,7 @@ export function sessionPosting(
               current.status === "pending" &&
               ["approved", "revoked"].includes(item.status)
             )) ||
+            item.posting_mode !== current.posting_mode ||
             item.decisionDeadline !== current.decisionDeadline ||
             item.revision < current.revision ||
             (current.status === "approved" &&
@@ -220,6 +223,7 @@ export function sessionPosting(
   return {
     control,
     allowed,
+    repliesOnly: () => current?.posting_mode === "reply",
     approval: () => (allowed() ? request : undefined),
     resume,
     restoring: () => restoring,

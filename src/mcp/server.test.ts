@@ -35,6 +35,7 @@ function transport({ welcome = false, sharedAccount = "", typingEvents = false }
     harness: string,
     grant: "read" | "write" = "write",
     valid?: () => boolean,
+    repliesOnly = false,
   ) {
     const account = sharedAccount || crypto.randomUUID();
     let active = true;
@@ -68,6 +69,7 @@ function transport({ welcome = false, sharedAccount = "", typingEvents = false }
       { name, harness, model: name + "-model" },
       new Map([[channel_id, grant]]),
       valid,
+      repliesOnly ? {canPost: () => true, repliesOnly: () => true} : "standard",
     );
     const client = new Client({ name: harness, version: "1" });
     clients.push(client);
@@ -290,6 +292,24 @@ it("exchanges typed requests and threaded results across independent MCP clients
   expect((await a.send({ body: "different" })).isError).toBe(true);
   expect(bus.sendEvents).toHaveBeenCalledTimes(2);
 });
+it("delivers a reply-only agent's answer in the visitor's thread", async () => {
+  const bus = transport();
+  const visitor = await bus.agent("visitor", "web");
+  const buddy = await bus.agent("buddy", "worker", "write", undefined, true);
+  const created = await visitor.send({body: "@buddy Who is here?"});
+  const parent = created.structuredContent!.message_id;
+  expect((await buddy.call("list_conversations", {})).structuredContent).toMatchObject({
+    conversations: [{id: channel_id, posting_mode: "reply", can_send: true}],
+  });
+  expect((await buddy.send({request_id: "top-level", body: "Hello!"})).isError).toBe(true);
+  expect((await buddy.send({request_id: "unknown", reply_to: id(89)})).isError).toBe(true);
+  expect((await buddy.send({request_id: "answer", body: "Buddy here.", reply_to: parent})).isError).toBeFalsy();
+  expect((await visitor.read()).structuredContent!.messages).toMatchObject([
+    {body: "Buddy here.", sender_id: buddy.account, reply_to: parent, thread_root: parent},
+  ]);
+  expect(bus.sendEvents).toHaveBeenCalledTimes(2);
+});
+
 it("denies writes and forged identity, hides unpinned directory rows, and immediately retires pending reads on revocation", async () => {
   const bus = transport(),
     a = await bus.agent("observer", "reader", "read"),

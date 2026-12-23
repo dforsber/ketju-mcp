@@ -1,7 +1,8 @@
 import { z } from "zod";
 // Helsinki's device policy only accepts managed channel IDs. A matching
 // ID alone says nothing about whether the owner enabled read access.
-export const machineChannel = z.uuidv4();
+export const legacyMachineChannel = z.uuidv4();
+export const machineChannel = z.uuid().refine((id) => id !== "00000000-0000-0000-0000-000000000000");
 const identity = z.string().regex(/^[a-z][a-z0-9_-]{0,30}$/);
 export const deviceConfig = z
   .strictObject({

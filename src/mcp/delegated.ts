@@ -247,6 +247,7 @@ export function openDelegatedReader(
     posting
       ? {
           canPost: posting.allowed,
+          repliesOnly: posting.repliesOnly,
           restoring: posting.restoring,
           restoreForSend: posting.resume,
         }

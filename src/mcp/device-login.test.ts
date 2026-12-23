@@ -24,7 +24,7 @@ const metadata = {
   device_authorization_endpoint: issuer + "/auth/oauth/device",
   token_endpoint: issuer + "/auth/oauth/token",
 };
-it("rejects built-in targets locally and gives safe guidance on a refused device request", async () => {
+it("requires server support for policy-based room assignments before requesting a code", async () => {
   const vault = {
     exclusive,
     getPassword: vi.fn(async () => null),
@@ -35,6 +35,7 @@ it("rejects built-in targets locally and gives safe guidance on a refused device
   const transport = vi
     .fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json(metadata))
+    .mockResolvedValueOnce(Response.json({...metadata, device_room_policies: "assignment-v1"}))
     .mockResolvedValueOnce(
       Response.json({ error: "private diagnostic" }, { status: 400 }),
     );
@@ -46,13 +47,13 @@ it("rejects built-in targets locally and gives safe guidance on a refused device
       show,
       transport,
     ),
-  ).rejects.toThrow(/Built-in channels/);
-  expect(transport).not.toHaveBeenCalled();
+  ).rejects.toThrow(/server does not support/);
+  expect(transport).toHaveBeenCalledTimes(1);
   expect(vault.getPassword).not.toHaveBeenCalled();
   await expect(
-    deviceLogin(config, vault, signal, show, transport),
+    deviceLogin({...config, channel: id(2).replace("-4000-", "-8000-")}, vault, signal, show, transport),
   ).rejects.toThrow(/before issuing a code.*workspace owner/);
-  expect(transport).toHaveBeenCalledTimes(2);
+  expect(transport).toHaveBeenCalledTimes(3);
   expect(show).not.toHaveBeenCalled();
   expect(vault.setPassword).not.toHaveBeenCalled();
 });
