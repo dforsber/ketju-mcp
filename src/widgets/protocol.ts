@@ -117,7 +117,8 @@ export type Activity = Pick<
   | "deleted"
 >;
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-export function widgetBoard(rows: readonly Activity[], channel: string) {
+export const pinLimit = 2;
+export function widgetBoards(rows: readonly Activity[], channel: string) {
   // Sort a bounded, already-scoped projection. Incoming and cached Arrow rows
   // can arrive in opposite orders. Ingest order never breaks ties.
   const sorted = rows
@@ -132,7 +133,8 @@ export function widgetBoard(rows: readonly Activity[], channel: string) {
         compare(a.sent_at, b.sent_at) || compare(a.message_id, b.message_id),
     );
   const roots = sorted.filter((r) => !r.reply_to);
-  for (let n = roots.length - 1; n >= 0; n--) {
+  const boards = [];
+  for (let n = roots.length - 1; n >= 0 && boards.length < pinLimit; n--) {
     const root = roots[n],
       initial = readWidget(root.body, false);
     let spec = initial;
@@ -215,6 +217,11 @@ export function widgetBoard(rows: readonly Activity[], channel: string) {
         values.set(slot, users);
       }
     }
-    return { root, spec, values, played, locations };
+    boards.push({ root, spec, values, played, locations });
   }
+  return boards;
+}
+export function widgetBoard(rows: readonly Activity[], channel: string) {
+  return widgetBoards(rows, channel)[0] as
+    ReturnType<typeof widgetBoards>[number] | undefined;
 }

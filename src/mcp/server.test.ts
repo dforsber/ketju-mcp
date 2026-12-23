@@ -140,6 +140,8 @@ it("publishes a widget exactly once and accepts scoped participant actions and a
     result.structuredContent,
   );
   const root = receipts[0].message_id;
+  expect((await call(alice,"pin_widget",{...pin,request_id:"second-pin",template:"calendar"})).structuredContent).toMatchObject({receipts:[{status:"accepted"}]});
+  expect((await call(alice,"read_widget",{channel_id})).structuredContent).toMatchObject({pins:[{title:"Team calendar"},{message_id:root,title:"Club vote"}]});
   const action = {
     channel_id,
     request_id: "v-1",
@@ -172,11 +174,11 @@ it("publishes a widget exactly once and accepts scoped participant actions and a
     ).structuredContent,
   ).toMatchObject({ receipts: [{ status: "accepted" }] });
   expect(
-    (await call(alice, "read_widget", { channel_id })).structuredContent,
+    (await call(alice, "read_widget", { channel_id,message_id:root })).structuredContent,
   ).toMatchObject({
     widget: { message_id: root, choices: { "outings/i1": [bob.account] } },
   });
-  expect(bus.sendEvents).toHaveBeenCalledTimes(3);
+  expect(bus.sendEvents).toHaveBeenCalledTimes(4);
 });
 it("delivers an explicit participant mention only within its conversation", async () => {
   const bus = transport();

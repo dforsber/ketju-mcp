@@ -1,6 +1,6 @@
 import { prepareOwnerMessage } from "./owner-message";
 import {widgetGallery} from "../widgets/gallery";
-import {widgetDefinition, widgetBody, widgetAction, readWidget, widgetBoard} from "../widgets/protocol";
+import {widgetDefinition, widgetBody, widgetAction, readWidget, widgetBoards} from "../widgets/protocol";
 import { typingTool } from "./typing-tool";
 import { richFields, richBody, existingImage, imageRefs } from "./rich-message";
 import type { Conversations } from "./conversations";
@@ -255,7 +255,7 @@ class Inbox {
 // Publish the read schemas once. An idle tool has no credential, client or
 // login callback. Only an explicit connect_agent can install the handlers.
 type ReaderHandlers = {
-  widgetState?: (channel:string)=>ReturnType<typeof widgetBoard>;
+  widgetStates?: (channel:string)=>ReturnType<typeof widgetBoards>;
   writeWidget?: (channel:string, requestId:string, body:string, parent:string | undefined, signal:AbortSignal)=>ReturnType<typeof guarded>;
   ownedWidget?: (channel:string, root:string)=>boolean;
   widgetRoot?: (channel: string, root: string) => ReturnType<typeof readWidget>;
@@ -627,22 +627,14 @@ export function agentServer(
   };
   if (readOnly) prepareWidgetTools(server);
   else prepareBatchTools(server);
-  const widgetState = (channel: string) => {
+  const widgetStates = (channel: string) => {
     const view = current(channel);
-    return widgetBoard(
-      client.widgetHistory?.(channel)?.widgetRows ?? view.messages,
-      channel,
-    );
+    return widgetBoards(client.widgetHistory?.(channel)?.widgetRows ?? view.messages, channel);
   };
-  readers.current.widgetState = widgetState;
-  readers.current.ownedWidget = (channel, root) => {
-    const pin = widgetState(channel)?.root;
-    return pin?.message_id === root && pin.sender_id === actor;
-  };
-  readers.current.widgetRoot = (channel, root) => {
-    const board = widgetState(channel);
-    return board?.root.message_id === root ? board.spec : undefined;
-  };
+  readers.current.widgetStates = widgetStates;
+  const widgetState = (channel:string,root:string) => widgetStates(channel).find(b=>b.root.message_id===root);
+  readers.current.ownedWidget = (channel, root) => widgetState(channel,root)?.root.sender_id === actor;
+  readers.current.widgetRoot = (channel, root) => widgetState(channel,root)?.spec;
   readers.current.writeWidget = (channel, requestId, body, parent, signal) =>
     guarded(async () => {
       current(channel);
@@ -719,7 +711,7 @@ function prepareWidgetTools(server: McpServer) {
     "widget_catalog",
     {
       description:
-        "List channel app templates, or get one complete editable definition. Blocks combine tasks, ranked votes, MP3/video playlists, calendars, voluntary meeting points and a two-player game. A channel can show one pin at a time.",
+        "List channel app templates, or get one complete editable definition. Blocks combine tasks, ranked votes, MP3/video playlists, calendars, voluntary meeting points and a two-player game. A channel shows its two most recent pins.",
       inputSchema: z.strictObject({ template: z.string().max(48).optional() }),
       annotations: { readOnlyHint: true },
     },
@@ -743,16 +735,18 @@ function prepareWidgetTools(server: McpServer) {
     "read_widget",
     {
       description:
-        "Read the current pin and shared choices in the assigned conversation. Empty means no pin in available history.",
-      inputSchema: z.strictObject({ channel_id: id }),
+        "Read the newest pin, or select either displayed pin by message_id, and its shared choices in the assigned conversation. Empty means no pin in available history.",
+      inputSchema: z.strictObject({ channel_id: id, message_id:id.optional() }),
       annotations: { readOnlyHint: true },
     },
-    ({ channel_id }) =>
+    ({ channel_id, message_id }) =>
       guarded(async () => {
-        if (!readers.current?.widgetState)
+        if (!readers.current?.widgetStates)
           throw new Refused("Widget reader unavailable.");
-        const board = readers.current.widgetState(channel_id);
+        const boards = readers.current.widgetStates(channel_id);
+        const board = message_id ? boards.find(b=>b.root.message_id===message_id) : boards[0];
         return {
+          pins: boards.map(b=>({message_id:b.root.message_id,title:b.spec.title})),
           widget: board
             ? {
                 message_id: board.root.message_id,
@@ -785,7 +779,7 @@ function prepareWidgetTools(server: McpServer) {
     "pin_widget",
     {
       description:
-        "Pin an interactive app in this exact writable conversation. Use widget_catalog to choose a template, or supply a validated definition with stable block/item IDs. A new root replaces the displayed pin. To update your own existing app while keeping choices on stable item IDs, pass replace_root. Optional layout supports simple HTML, isolated SVG, button data-action='block/item' and output data-count='block/item'. Share only information intended for every member. A verified receipt contains message_id for interactions. Do not retry an uncertain write.",
+        "Pin an interactive app in this exact writable conversation. Use widget_catalog to choose a template, or supply a validated definition with stable block/item IDs. A third root retires the oldest displayed pin. To update your own existing app while keeping choices on stable item IDs, pass replace_root. Optional layout supports simple HTML, isolated SVG, button data-action='block/item' and output data-count='block/item'. Share only information intended for every member. A verified receipt contains message_id for interactions. Do not retry an uncertain write.",
       inputSchema: z.strictObject({
         channel_id: id,
         request_id: label,
