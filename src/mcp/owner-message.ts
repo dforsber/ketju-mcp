@@ -17,6 +17,7 @@ import { Outbox } from "./outbox";
 
 const input = z.strictObject({
   request_id: z.string().regex(agentLabel),
+  thread_root: z.uuid().optional(),
   ...effectFields,
   ...richFields,
   body: z
@@ -75,7 +76,7 @@ export function prepareOwnerMessage(server: McpServer) {
     "send_owner_dm",
     {
       description:
-        "Send one private message to this approved agent's owner only. No public fallback. Requires an attached agent and server support. Use a unique request_id. Never replay an unconfirmed send. To check for an echo, use read_messages on the owner conversation with include_self true and match id to receipt.message_id.",
+        "Send one private message to this approved agent's owner only. No public fallback. Requires an attached agent and server support. Pass the originating thread_root for a threaded reply. Use a unique request_id. Never replay an unconfirmed send. To check for an echo, use read_messages on the owner conversation with include_self true and match id to receipt.message_id.",
       inputSchema: input,
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
@@ -211,6 +212,12 @@ export function attachOwnerMessage(
     if (!valid()) throw Error();
     if (message.widgetChannel && conversations.owner()?.channel !== message.widgetChannel)
       throw Error("Owner conversation changed");
+    const thread = message.thread_root ?? message.widgetParent;
+    const channel = conversations.owner()?.channel;
+    if (message.thread_root && (!channel || !rows(channel).some(row =>
+      row.channel_id === channel && !row.deleted &&
+      (row.reply_to === message.thread_root || (!row.reply_to && row.message_id === message.thread_root)))))
+      throw Error("Unknown thread in owner conversation");
     return outbox.enqueue(
       grant.owner,
       grant,
@@ -245,7 +252,8 @@ export function attachOwnerMessage(
           logical_clock: 1n,
           occurred_at: stamp,
           ...richBody(message, "plain"),
-          ...(message.widgetChannel && {channel_id:message.widgetChannel, thread_root_id:message.widgetParent ?? null, reply_to_id:message.widgetParent ?? null}),
+          ...(message.widgetChannel && {channel_id: message.widgetChannel}),
+          ...(thread && channel && {channel_id: channel, thread_root_id: thread, reply_to_id: thread}),
           attachments: (() => {
             if (!message.image_id) return [];
             const channel = conversations.owner()?.channel;

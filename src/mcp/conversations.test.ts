@@ -323,6 +323,12 @@ it("pins and reads a private widget with a read-only primary and no public fallb
       delivered.mock.calls.map(([events]) => events[0].channel_id),
     ).toEqual([dm, dm]);
     expect(delivered.mock.calls[1][0][0].thread_root_id).toBe(message_id);
+    expect((await call("send_owner_dm", {request_id: "threaded-confirmation", body: "Counted",
+      thread_root: message_id})).structuredContent).toMatchObject({receipt: {status: "accepted"}});
+    expect(delivered.mock.calls[2][0][0]).toMatchObject({channel_id: dm, thread_root_id: message_id, reply_to_id: message_id});
+    expect((await call("send_owner_dm", {request_id: "unknown-thread", body: "Counted",
+      thread_root: general})).isError).toBe(true);
+    expect(delivered).toHaveBeenCalledTimes(3);
   } finally {
     await close();
   }

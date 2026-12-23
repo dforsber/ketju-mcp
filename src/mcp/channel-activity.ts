@@ -1,3 +1,4 @@
+import { readWidget } from "../widgets/protocol";
 // One waiting local host per subscription. Retain identifiers only, then
 // recheck the authorized projection before disclosing each new live message.
 import { z } from "zod";
@@ -89,6 +90,7 @@ export function channelActivity(
           sender_name: row.sender_name.slice(0, 128),
           sender_kind: agentTag(row.source, "name") ? "agent" : row.sender_kind,
           body: row.body.slice(0, 8192),
+          ...(readWidget(row.body, !!row.reply_to) && {widget_thread: row.reply_to || id}),
           mentioned: addressed(row),
           spoken_locale: spokenLocale(row),
           ...(row.reply_to && { thread_root: row.reply_to, thread_reply: followsThread?.(row) === true }),
