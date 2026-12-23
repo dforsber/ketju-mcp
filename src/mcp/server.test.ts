@@ -115,6 +115,22 @@ it("sends a conversational effect using the existing message attribute", async (
   expect(bus.sendEvents).toHaveBeenCalledOnce();
   expect(bus.sendEvents.mock.calls[0][1][0].attributes.get("chat.spell")?.text).toBe("thanks");
 });
+it("discovers the HTML SDK, creates a custom app and replays shared field changes", async () => {
+  const agent = await transport().agent("planner","first");
+  const {channelApps, appContract} = await import("../widgets/authoring");
+  const catalog = await agent.call("widget_catalog", {contract:true});
+  expect(catalog.structuredContent).toMatchObject({sdk:{version:1, example:{presentation:"html"}}});
+  const apps = channelApps(request => agent.client.callTool(request), channel_id);
+  const receipts = (await apps.pin(appContract.example, "desk-pin")).receipts as {status:string; message_id:string}[];
+  expect(receipts[0].status).toBe("accepted");
+  const root = receipts[0].message_id;
+  await apps.dispatch(root, {block:"shift",item:"desk",active:true,value:"Desk B"}, "desk-field");
+  await apps.dispatch(root, {block:"shift",item:"briefed",active:true}, "desk-ready");
+  expect(await apps.read(root)).toMatchObject({widget:{fields:{"shift/desk":"Desk B"},choices:{"shift/briefed":[agent.account]}}});
+  await apps.dispatch(root, {block:"shift",item:"desk",active:false},"desk-clear");
+  expect((await apps.read(root)).widget).toMatchObject({fields:{}});
+  await expect(apps.dispatch(root, {block:"shift",item:"briefed",active:true,value:"bad"},"bad-slot")).rejects.toThrow();
+});
 it("publishes a widget exactly once and accepts scoped participant actions and author updates", async () => {
   const bus = transport(),
     alice = await bus.agent("planner", "first"),

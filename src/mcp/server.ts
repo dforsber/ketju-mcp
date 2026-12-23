@@ -1,3 +1,7 @@
+import { appContract } from "../widgets/authoring";
+import { acceptsAction, widgetRows } from "../widgets/protocol";
+import { attachmentLimits } from "../chat/attachment-limits";
+import { attachmentMediaKind } from "../chat/media";
 import { prepareOwnerMessage } from "./owner-message";
 import {widgetGallery} from "../widgets/gallery";
 import {widgetDefinition, widgetBody, widgetAction, readWidget, widgetBoards} from "../widgets/protocol";
@@ -99,7 +103,12 @@ function project(m: Message, arrival = false) {
     thread_root: m.reply_to || undefined,
     reply_to: m.source?.reply_to_id ?? undefined,
     body: m.body.slice(0, 8192),
-    ...(m.source?.attachments.length && !m.deleted ? {images:imageRefs(m).map(f=>({asset_id:f.attachment_id,name:f.name,mime_type:f.mime_type}))} : {}),
+    ...(m.source?.attachments.length && !m.deleted ? {
+      images: imageRefs(m).map(f => ({asset_id: f.attachment_id, name: f.name, mime_type: f.mime_type})),
+      media: m.source.attachments.filter(f => f.storage_ref === "asset:" + f.attachment_id && f.size_bytes > 0n && f.size_bytes <= BigInt(attachmentLimits.fileBytes)).map(f => ({
+        label: f.name, mediaType: attachmentMediaKind(f.mime_type) ?? "file", media: "attachment:" + m.message_id + "/" + m.source!.event_id + "/" + f.attachment_id,
+      })),
+    } : {}),
     mentions: m.source?.mentions ?? [],
     truncated: m.body.length > 8192,
     deleted: !!m.deleted,
@@ -629,10 +638,9 @@ export function agentServer(
   else prepareBatchTools(server);
   const widgetStates = (channel: string) => {
     const view = current(channel);
-    const messages = new Map<string, Message>();
-    for(const rows of [view.messages,client.widgetHistory?.(channel)?.widgetRows??[]])
-      for(const row of rows) messages.set(row.message_id,row);
-    return widgetBoards([...messages.values()], channel,true);
+    const history = client.widgetHistory?.(channel);
+    const resident = inboxes.get(channel)?.owner?.merge(view.messages) ?? view.messages;
+    return widgetBoards(widgetRows(view.channel, actor, history?.widgetRows, resident), channel, true);
   };
   readers.current.widgetStates = widgetStates;
   const widgetState = (channel:string,root:string) => widgetStates(channel).find(b=>b.root.message_id===root);
@@ -714,15 +722,17 @@ function prepareWidgetTools(server: McpServer) {
     "widget_catalog",
     {
       description:
-        "List channel app templates, or get one complete editable definition. Blocks combine tasks, ranked votes, MP3/video playlists, calendars, voluntary meeting points and a two-player game. For food selection use the lunch template, with ranked vote bars and a 15-minute timer. Set durationMinutes (1–10080) on a poll block for another duration.",
-      inputSchema: z.strictObject({ template: z.string().max(48).optional() }),
+        "Discover the v1 distributed HTML app SDK and component bindings. Set contract=true for the authoring guide and a custom app. Templates are optional examples. Blocks combine tasks, ranked votes, MP3/video playlists, calendars, voluntary meeting points and a two-player game. Any item can carry media. Use image blocks for slide decks and audio blocks for MP3 playlists, in presentation order. For food selection use the lunch template, with ranked vote bars and a 15-minute timer. Set durationMinutes (1–10080) on a poll block for another duration.",
+      inputSchema: z.strictObject({ template: z.string().max(48).optional(), contract:z.boolean().optional() }),
       annotations: { readOnlyHint: true },
     },
-    ({ template }) =>
+    ({ template, contract }) =>
       guarded(async () => {
+        if (contract) return {sdk:appContract};
         const examples = widgetGallery();
         if (!template)
           return {
+            authoring: "Call widget_catalog with contract=true to design your own HTML app. Its thread is the shared change log.",
             templates: Object.entries(examples).map(([id, w]) => ({
               id,
               title: w.title,
@@ -755,6 +765,7 @@ function prepareWidgetTools(server: McpServer) {
                 message_id: board.root.message_id,
                 definition: board.spec,
                 pollClosesAt: Object.fromEntries([...board.deadlines].map(([key,time])=>[key,new Date(time).toISOString()])),
+                fields: Object.fromEntries(board.fields),
                 choices: Object.fromEntries(
                   [...board.values].map(([key, voters]) => [key, [...voters]]),
                 ),
@@ -783,7 +794,7 @@ function prepareWidgetTools(server: McpServer) {
     "pin_widget",
     {
       description:
-        "Pin an interactive app in this exact writable conversation. Use widget_catalog to choose a template, or supply a validated definition with stable block/item IDs. A third root retires the oldest displayed pin. To update your own existing app while keeping choices on stable item IDs, pass replace_root. Optional layout supports simple HTML, isolated SVG, button data-action='block/item' and output data-count='block/item'. Share only information intended for every member. A verified receipt contains message_id for interactions. Do not retry an uncertain write.",
+        "Pin an interactive app in this exact writable conversation. For a custom HTML app, call widget_catalog({contract:true}), then supply a definition with presentation=html, HTML layout and stable block/item IDs. The pin identifies the instance and its thread is the change and audit log. Set item.media to a public HTTPS source or a media reference from a message in this channel. Set item.mediaType to image, audio, video or file for extensionless URLs and attachments. Use image blocks for slide decks and audio blocks for playlists. A third root retires the oldest displayed pin. To update your own existing app while keeping choices on stable item IDs, pass replace_root. Optional layout supports simple HTML, isolated SVG, button data-action='block/item' and output data-count='block/item'. Share only information intended for every member. A verified receipt contains message_id for interactions. Do not retry an uncertain write.",
       inputSchema: z.strictObject({
         channel_id: id,
         request_id: label,
@@ -859,10 +870,7 @@ function prepareWidgetTools(server: McpServer) {
       if (
         !slot?.writeWidget ||
         !board ||
-        !board.spec.blocks.some(
-          (b) =>
-            b.id === action.block && b.items.some((i) => i.id === action.item),
-        )
+        !acceptsAction(board.spec.blocks.find(b => b.id === action.block), action)
       )
         return guarded(async () => {
           throw new Refused(

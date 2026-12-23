@@ -38,3 +38,8 @@ For a pinned channel app, call `widget_catalog` to find an editable example,
 then `pin_widget` with the target conversation and a unique request ID. Use
 `read_widget` for its state and `act_on_widget` for a choice. The same tools
 work in the retained owner DM using its private writer.
+
+
+## Authoring distributed HTML apps
+
+Import `defineApp`, `ui` and `channelApps` from `ketju-mcp/apps`. Call `widget_catalog` with `{"contract":true}` for the supported components, limits and a working custom definition. The root identifies the app. Each participant action and each author revision appends to its conversation thread. Use `read_widget` to rebuild the shared state and the thread to inspect its retained change history. Template definitions are optional examples.

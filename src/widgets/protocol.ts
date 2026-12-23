@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { linkedMediaKind } from "../chat/media";
-import type { Message } from "../model";
+import { widgetMediaKind } from "./media";
+import type { Channel, Message } from "../model";
 
 // Public wire format. Normal scoped chat messages carry definitions and thread
 // replies carry interactions. Older clients can still show their summary line.
@@ -11,9 +11,11 @@ const date = z.iso.date();
 const item = z.strictObject({
   id: key,
   label: title,
+  field: z.literal("text").optional(),
   detail: z.string().max(200).optional(),
   date: date.optional(),
-  media: z.string().max(500).optional(),
+  media: z.string().min(1).max(3000).optional(),
+  mediaType: z.enum(["image", "audio", "video", "file"]).optional(),
   point: z
     .tuple([z.number().min(-90).max(90), z.number().min(-180).max(180)])
     .optional(),
@@ -22,6 +24,7 @@ const block = z.strictObject({
   id: key,
   title,
   type: z.enum([
+    "app",
     "tasks",
     "poll",
     "calendar",
@@ -37,7 +40,8 @@ const block = z.strictObject({
 export const widgetDefinition = z
   .strictObject({
     title,
-    layout: z.string().max(1800).optional(),
+    layout: z.string().max(2400).optional(),
+    presentation: z.literal("html").optional(),
     summary: z.string().max(220).optional(),
     accent: z
       .enum(["teal", "amber", "indigo", "rose", "green", "blue"])
@@ -49,6 +53,8 @@ export const widgetDefinition = z
       ctx.addIssue({ code: "custom", message });
     if (new Set(value.blocks.map((b) => b.id)).size !== value.blocks.length)
       invalid("Duplicate block ID");
+    if (value.presentation && !value.layout?.trim())
+      invalid("HTML applications need a layout");
     for (const b of value.blocks) {
       if (b.durationMinutes !== undefined && b.type !== "poll")
         invalid("Only polls have a voting duration");
@@ -57,22 +63,20 @@ export const widgetDefinition = z
       if (b.type === "game" && b.items.length !== 9)
         invalid("Use nine cells for a game");
       for (const i of b.items) {
+        if (i.field && b.type !== "app")
+          invalid("Text fields belong to app blocks");
         if (b.type === "calendar" && !i.date)
           invalid("Calendar entries need ISO dates");
         if (b.type === "map" && !i.point)
           invalid("Map places need latitude and longitude");
-        if (b.type === "audio" || b.type === "video" || b.type === "image") {
-          if (
-            !i.media ||
-            (!["sample:" + b.type, "sample:" + b.type + "-2"].includes(
-              i.media,
-            ) &&
-              linkedMediaKind(i.media) !== b.type)
-          )
-            invalid(
-              "Use a matching public HTTPS media file or sample:" + b.type,
-            );
-        } else if (i.media) invalid("Only playlist entries have media");
+        const needsMedia =
+          ["image", "audio", "video"].includes(b.type) ||
+          i.media !== undefined ||
+          i.mediaType !== undefined;
+        if (needsMedia && !widgetMediaKind(i, b.type))
+          invalid(
+            "Use a matching public HTTPS source, packaged sample, or typed channel attachment reference",
+          );
       }
     }
   });
@@ -87,11 +91,21 @@ const action = z.strictObject({
   item: key,
   active: z.boolean(),
   point: point.optional(),
+  value: z.string().trim().min(1).max(200).optional(),
 });
 export const widgetAction = action;
 export const widgetUpdate = z.strictObject({ definition: widgetDefinition });
 export type WidgetUpdate = z.infer<typeof widgetUpdate>;
 export type WidgetAction = z.infer<typeof action>;
+export function acceptsAction(block: Block | undefined, action: WidgetAction) {
+  const item = block?.items.find((i) => i.id === action.item);
+  if (!item || (action.point && (block?.type !== "map" || !action.active)))
+    return false;
+  if (item.field) return action.active === (action.value !== undefined);
+  return (
+    action.value === undefined && (block?.type !== "game" || action.active)
+  );
+}
 const unpin = z.strictObject({ pinned: z.literal(false) });
 export function widgetBody(
   value: Widget | WidgetAction | WidgetUpdate | { pinned: false },
@@ -123,8 +137,29 @@ export type Activity = Pick<
   | "reply_to"
   | "sent_at"
   | "deleted"
+  | "source"
+  | "delivery"
 >;
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+export function widgetRows(
+  channel: Pick<Channel, "id" | "kind" | "members">,
+  viewer: string,
+  ...sources: (readonly Activity[] | undefined)[]
+) {
+  const merged = new Map<string, Activity>();
+  for (const source of sources) {
+    for (const row of source ?? []) {
+      if (row.channel_id !== channel.id) continue;
+      const recipient = row.source?.recipient_id;
+      const visible = !recipient || (channel.kind === "direct" &&
+        (recipient === viewer || (row.sender_id === viewer && channel.members?.includes(recipient))));
+      if (!row.deleted && !row.delivery && !row.source?.expires_at && visible && row.body.startsWith(widgetPrefix))
+        merged.set(row.message_id, row);
+      else merged.delete(row.message_id);
+    }
+  }
+  return [...merged.values()];
+}
 export const pinLimit = 2;
 export function widgetBoards(
   rows: readonly Activity[],
@@ -177,15 +212,18 @@ export function widgetBoards(
           );
       }
     }
+    const versions = [{ row: root, spec }];
     timedPolls(spec, root.sent_at);
     for (const edit of changes) {
       if (edit.sender_id !== root.sender_id) continue;
       const update = readWidget(edit.body, true);
       if (update && "definition" in update) {
         spec = update.definition;
+        versions.push({ row: edit, spec });
         timedPolls(spec, edit.sent_at);
       }
     }
+    const fields = new Map<string, string>();
     const values = new Map<string, Set<string>>();
     const locations = new Map<string, Map<string, [number, number]>>();
     const played = new Map<
@@ -196,12 +234,17 @@ export function widgetBoards(
       const change = readWidget(row.body, true);
       if (!change || !("active" in change)) continue;
       const b = spec.blocks.find((b) => b.id === change.block);
-      if (!b?.items.some((i) => i.id === change.item)) continue;
+      if (!b || !acceptsAction(b, change)) continue;
       const deadline = deadlines.get(b.id);
       if (deadline !== undefined && !(Date.parse(row.sent_at) < deadline))
         continue;
       const actor = row.sender_id;
-      if (change.point && (b.type !== "map" || !change.active)) continue;
+      if (b.items.find((i) => i.id === change.item)?.field) {
+        const key = b.id + "/" + change.item;
+        if (change.value !== undefined) fields.set(key, change.value);
+        else fields.delete(key);
+        continue;
+      }
       if (b.type === "map") {
         const markers =
           locations.get(b.id) ?? new Map<string, [number, number]>();
@@ -257,7 +300,17 @@ export function widgetBoards(
         values.set(slot, users);
       }
     }
-    boards.push({ root, spec, values, played, locations, pinned, deadlines });
+    boards.push({
+      root,
+      spec,
+      values,
+      played,
+      locations,
+      pinned,
+      deadlines,
+      versions,
+      fields,
+    });
   }
   return boards;
 }

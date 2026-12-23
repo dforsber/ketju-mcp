@@ -1,4 +1,5 @@
-import { chmod } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
+import { readFile, writeFile, chmod } from "node:fs/promises";
 import { build } from "vite";
 
 await build({
@@ -20,3 +21,6 @@ await build({
   },
 });
 await chmod("dist/ketju-mcp.mjs", 0o755);
+
+// The authoring SDK is a standalone ESM entry for agent programs.
+await writeFile("dist/channel-apps.mjs", stripTypeScriptTypes(await readFile("src/widgets/authoring.ts", "utf8")));

@@ -53,7 +53,7 @@ export function videoProvider(input: string) {
 
 // Remote links use the browser's image/media decoders only. Never open a
 // document or arbitrary frame as embedded media, or target a local service.
-export function linkedMediaKind(value: string, imageHint = false) {
+export function publicMediaUrl(value: string) {
   let u: URL;
   try {
     u = new URL(value);
@@ -72,6 +72,13 @@ export function linkedMediaKind(value: string, imageHint = false) {
     u.origin === globalThis.location?.origin
   )
     return;
+  return u;
+}
+
+export function linkedMediaKind(value: string, imageHint = false) {
+  const u = publicMediaUrl(value);
+  if (!u) return;
+  const host = u.hostname.replace(/\.$/, "");
   // Picsum's size routes serve images through a redirect. Recognize them
   // before making a request so a random image is fetched only for display.
   if (
