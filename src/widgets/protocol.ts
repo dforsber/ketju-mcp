@@ -31,6 +31,7 @@ const block = z.strictObject({
     "map",
     "game",
   ]),
+  durationMinutes: z.number().int().min(1).max(10080).optional(),
   items: z.array(item).min(1).max(24),
 });
 export const widgetDefinition = z
@@ -49,6 +50,8 @@ export const widgetDefinition = z
     if (new Set(value.blocks.map((b) => b.id)).size !== value.blocks.length)
       invalid("Duplicate block ID");
     for (const b of value.blocks) {
+      if (b.durationMinutes !== undefined && b.type !== "poll")
+        invalid("Only polls have a voting duration");
       if (new Set(b.items.map((i) => i.id)).size !== b.items.length)
         invalid("Duplicate item ID");
       if (b.type === "game" && b.items.length !== 9)
@@ -162,10 +165,26 @@ export function widgetBoards(
       seen <= pinLimit &&
       !changes.some((r) => "pinned" in (readWidget(r.body, true) ?? {}));
     if (!archive && !pinned) continue;
+    // The first author definition to set a timer fixes its deadline. Reopening,
+    // reordering or renaming an option must never start another voting period.
+    const deadlines = new Map<string, number>();
+    function timedPolls(def: Widget, timestamp: string) {
+      for (const block of def.blocks) {
+        if (block.durationMinutes && !deadlines.has(block.id))
+          deadlines.set(
+            block.id,
+            Date.parse(timestamp) + block.durationMinutes * 60_000,
+          );
+      }
+    }
+    timedPolls(spec, root.sent_at);
     for (const edit of changes) {
       if (edit.sender_id !== root.sender_id) continue;
       const update = readWidget(edit.body, true);
-      if (update && "definition" in update) spec = update.definition;
+      if (update && "definition" in update) {
+        spec = update.definition;
+        timedPolls(spec, edit.sent_at);
+      }
     }
     const values = new Map<string, Set<string>>();
     const locations = new Map<string, Map<string, [number, number]>>();
@@ -178,6 +197,9 @@ export function widgetBoards(
       if (!change || !("active" in change)) continue;
       const b = spec.blocks.find((b) => b.id === change.block);
       if (!b?.items.some((i) => i.id === change.item)) continue;
+      const deadline = deadlines.get(b.id);
+      if (deadline !== undefined && !(Date.parse(row.sent_at) < deadline))
+        continue;
       const actor = row.sender_id;
       if (change.point && (b.type !== "map" || !change.active)) continue;
       if (b.type === "map") {
@@ -235,7 +257,7 @@ export function widgetBoards(
         values.set(slot, users);
       }
     }
-    boards.push({ root, spec, values, played, locations, pinned });
+    boards.push({ root, spec, values, played, locations, pinned, deadlines });
   }
   return boards;
 }

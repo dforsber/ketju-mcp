@@ -180,6 +180,21 @@ it("publishes a widget exactly once and accepts scoped participant actions and a
   });
   expect(bus.sendEvents).toHaveBeenCalledTimes(4);
 });
+it("reports the shared food poll deadline and refuses a late vote before ingest",async()=>{
+ const bus=transport(),alice=await bus.agent("planner","first");
+ const pin=await alice.call("pin_widget",{channel_id,request_id:"lunch-pin",template:"lunch"});
+ const [{message_id}]=pin.structuredContent!.receipts as {message_id:string}[];
+ const state=(await alice.call("read_widget",{channel_id,message_id})).structuredContent!.widget as {pollClosesAt:{lunch:string}};
+ const close=Date.parse(state.pollClosesAt.lunch);
+ expect(close).toBeGreaterThan(Date.now());
+ const clock=vi.spyOn(Date,"now").mockReturnValue(close);
+ try {
+   const result=await alice.call("act_on_widget",{channel_id,message_id,request_id:"late-vote",action:{block:"lunch",item:"pizza",active:true}});
+   expect(result.isError).toBe(true);
+   expect(result.content).toEqual(expect.arrayContaining([expect.objectContaining({text:expect.stringMatching(/closed/i)})]));
+   expect(bus.sendEvents).toHaveBeenCalledOnce();
+ } finally {clock.mockRestore();}
+});
 it("delivers an explicit participant mention only within its conversation", async () => {
   const bus = transport();
   const writer = await bus.agent("writer", "codex");

@@ -258,7 +258,7 @@ type ReaderHandlers = {
   widgetStates?: (channel:string)=>ReturnType<typeof widgetBoards>;
   writeWidget?: (channel:string, requestId:string, body:string, parent:string | undefined, signal:AbortSignal)=>ReturnType<typeof guarded>;
   ownedWidget?: (channel:string, root:string)=>boolean;
-  widgetRoot?: (channel: string, root: string) => ReturnType<typeof readWidget>;
+  widgetRoot?: (channel: string, root: string) => ReturnType<typeof widgetBoards>[number] | undefined;
   send?: (
     input: z.infer<typeof send>,
     extra: { signal: AbortSignal },
@@ -637,7 +637,7 @@ export function agentServer(
   readers.current.widgetStates = widgetStates;
   const widgetState = (channel:string,root:string) => widgetStates(channel).find(b=>b.root.message_id===root);
   readers.current.ownedWidget = (channel, root) => widgetState(channel,root)?.root.sender_id === actor;
-  readers.current.widgetRoot = (channel, root) => widgetState(channel,root)?.spec;
+  readers.current.widgetRoot = widgetState;
   readers.current.writeWidget = (channel, requestId, body, parent, signal) =>
     guarded(async () => {
       current(channel);
@@ -714,7 +714,7 @@ function prepareWidgetTools(server: McpServer) {
     "widget_catalog",
     {
       description:
-        "List channel app templates, or get one complete editable definition. Blocks combine tasks, ranked votes, MP3/video playlists, calendars, voluntary meeting points and a two-player game. A channel shows its two most recent pins.",
+        "List channel app templates, or get one complete editable definition. Blocks combine tasks, ranked votes, MP3/video playlists, calendars, voluntary meeting points and a two-player game. For food selection use the lunch template, with ranked vote bars and a 15-minute timer. Set durationMinutes (1–10080) on a poll block for another duration.",
       inputSchema: z.strictObject({ template: z.string().max(48).optional() }),
       annotations: { readOnlyHint: true },
     },
@@ -754,6 +754,7 @@ function prepareWidgetTools(server: McpServer) {
             ? {
                 message_id: board.root.message_id,
                 definition: board.spec,
+                pollClosesAt: Object.fromEntries([...board.deadlines].map(([key,time])=>[key,new Date(time).toISOString()])),
                 choices: Object.fromEntries(
                   [...board.values].map(([key, voters]) => [key, [...voters]]),
                 ),
@@ -849,17 +850,16 @@ function prepareWidgetTools(server: McpServer) {
     },
     async ({ channel_id, request_id, message_id, action }, extra) => {
       const slot = readers.current;
-      let definition;
+      let board;
       try {
-        definition = slot?.widgetRoot?.(channel_id, message_id);
+        board = slot?.widgetRoot?.(channel_id, message_id);
       } catch {
         /* Fail closed. */
       }
       if (
         !slot?.writeWidget ||
-        !definition ||
-        !("blocks" in definition) ||
-        !definition.blocks.some(
+        !board ||
+        !board.spec.blocks.some(
           (b) =>
             b.id === action.block && b.items.some((i) => i.id === action.item),
         )
@@ -869,6 +869,8 @@ function prepareWidgetTools(server: McpServer) {
             "Writable widget or item unavailable in this conversation.",
           );
         });
+      if (Date.now() >= (board.deadlines.get(action.block) ?? Infinity))
+        return guarded(async () => { throw new Refused("Voting has closed. Read the widget for final results."); });
       return slot.writeWidget(
         channel_id,
         request_id,

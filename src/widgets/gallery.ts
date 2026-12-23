@@ -174,6 +174,27 @@ export function widgetGallery(now = new Date()) {
       },
     ],
     [
+      "lunch",
+      {
+        title: "Lunch vote",
+        accent: "amber",
+        summary: "Vote for each lunch you’d be happy to order.",
+        blocks: [
+          {
+            type: "poll",
+            id: "lunch",
+            title: "What shall we order?",
+            durationMinutes: 15,
+            items: [
+              { id: "thai", label: "Thai", detail: "Curry and rice" },
+              { id: "pizza", label: "Pizza", detail: "Pick your toppings" },
+              { id: "soup", label: "Soup", detail: "With fresh bread" },
+            ],
+          },
+        ],
+      },
+    ],
+    [
       "audio",
       {
         title: "Listening room",
