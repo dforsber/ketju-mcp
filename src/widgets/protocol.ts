@@ -89,7 +89,10 @@ export const widgetAction = action;
 export const widgetUpdate = z.strictObject({ definition: widgetDefinition });
 export type WidgetUpdate = z.infer<typeof widgetUpdate>;
 export type WidgetAction = z.infer<typeof action>;
-export function widgetBody(value: Widget | WidgetAction | WidgetUpdate) {
+const unpin = z.strictObject({ pinned: z.literal(false) });
+export function widgetBody(
+  value: Widget | WidgetAction | WidgetUpdate | { pinned: false },
+) {
   const body = widgetPrefix + JSON.stringify(value);
   if (body.length > 4000) throw Error("Widget exceeds 4000 characters");
   return body;
@@ -99,7 +102,9 @@ export function readWidget(text: string, reply: boolean) {
   try {
     const data: unknown = JSON.parse(text.slice(widgetPrefix.length));
     return reply
-      ? (action.safeParse(data).data ?? widgetUpdate.safeParse(data).data)
+      ? (action.safeParse(data).data ??
+          widgetUpdate.safeParse(data).data ??
+          unpin.safeParse(data).data)
       : widgetDefinition.safeParse(data).data;
   } catch {
     return;
@@ -118,7 +123,11 @@ export type Activity = Pick<
 >;
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 export const pinLimit = 2;
-export function widgetBoards(rows: readonly Activity[], channel: string) {
+export function widgetBoards(
+  rows: readonly Activity[],
+  channel: string,
+  archive = false,
+) {
   // Sort a bounded, already-scoped projection. Incoming and cached Arrow rows
   // can arrive in opposite orders. Ingest order never breaks ties.
   const sorted = rows
@@ -133,18 +142,28 @@ export function widgetBoards(rows: readonly Activity[], channel: string) {
         compare(a.sent_at, b.sent_at) || compare(a.message_id, b.message_id),
     );
   const roots = sorted.filter((r) => !r.reply_to);
+  const children = new Map<string, Activity[]>();
+  for (const row of sorted)
+    if (row.reply_to) {
+      const group = children.get(row.reply_to);
+      if (group) group.push(row);
+      else children.set(row.reply_to, [row]);
+    }
   const boards = [];
-  for (let n = roots.length - 1; n >= 0 && boards.length < pinLimit; n--) {
+  let seen = 0;
+  for (let n = roots.length - 1; n >= 0 && (archive || seen < pinLimit); n--) {
     const root = roots[n],
       initial = readWidget(root.body, false);
     let spec = initial;
     if (!spec || !("blocks" in spec)) continue;
-    for (const edit of sorted) {
-      if (
-        edit.reply_to !== root.message_id ||
-        edit.sender_id !== root.sender_id
-      )
-        continue;
+    seen++;
+    const changes = children.get(root.message_id) ?? [];
+    const pinned =
+      seen <= pinLimit &&
+      !changes.some((r) => "pinned" in (readWidget(r.body, true) ?? {}));
+    if (!archive && !pinned) continue;
+    for (const edit of changes) {
+      if (edit.sender_id !== root.sender_id) continue;
       const update = readWidget(edit.body, true);
       if (update && "definition" in update) spec = update.definition;
     }
@@ -154,8 +173,7 @@ export function widgetBoards(rows: readonly Activity[], channel: string) {
       string,
       { players: string[]; cells: Map<string, string>; winner?: string }
     >();
-    for (const row of sorted) {
-      if (row.reply_to !== root.message_id) continue;
+    for (const row of changes) {
       const change = readWidget(row.body, true);
       if (!change || !("active" in change)) continue;
       const b = spec.blocks.find((b) => b.id === change.block);
@@ -217,7 +235,7 @@ export function widgetBoards(rows: readonly Activity[], channel: string) {
         values.set(slot, users);
       }
     }
-    boards.push({ root, spec, values, played, locations });
+    boards.push({ root, spec, values, played, locations, pinned });
   }
   return boards;
 }

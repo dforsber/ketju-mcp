@@ -629,7 +629,10 @@ export function agentServer(
   else prepareBatchTools(server);
   const widgetStates = (channel: string) => {
     const view = current(channel);
-    return widgetBoards(client.widgetHistory?.(channel)?.widgetRows ?? view.messages, channel);
+    const messages = new Map<string, Message>();
+    for(const rows of [view.messages,client.widgetHistory?.(channel)?.widgetRows??[]])
+      for(const row of rows) messages.set(row.message_id,row);
+    return widgetBoards([...messages.values()], channel,true);
   };
   readers.current.widgetStates = widgetStates;
   const widgetState = (channel:string,root:string) => widgetStates(channel).find(b=>b.root.message_id===root);
@@ -735,7 +738,7 @@ function prepareWidgetTools(server: McpServer) {
     "read_widget",
     {
       description:
-        "Read the newest pin, or select either displayed pin by message_id, and its shared choices in the assigned conversation. Empty means no pin in available history.",
+        "Read current pins or look up a widget by message_id in available conversation history, including after unpinning it.",
       inputSchema: z.strictObject({ channel_id: id, message_id:id.optional() }),
       annotations: { readOnlyHint: true },
     },
@@ -744,9 +747,9 @@ function prepareWidgetTools(server: McpServer) {
         if (!readers.current?.widgetStates)
           throw new Refused("Widget reader unavailable.");
         const boards = readers.current.widgetStates(channel_id);
-        const board = message_id ? boards.find(b=>b.root.message_id===message_id) : boards[0];
+        const board = message_id ? boards.find(b=>b.root.message_id===message_id) : boards.find(b=>b.pinned);
         return {
-          pins: boards.map(b=>({message_id:b.root.message_id,title:b.spec.title})),
+          pins: boards.filter(b=>b.pinned).map(b=>({message_id:b.root.message_id,title:b.spec.title})),
           widget: board
             ? {
                 message_id: board.root.message_id,

@@ -53,29 +53,34 @@ export function widgetGallery(now = new Date()) {
       { id: "square", label: "Market Square", point: [60.1671, 24.9525] },
     ],
   };
+  // Named figures bind to normal block IDs. Older clients still render the
+  // same items and submit the same channel actions through their default UI.
+  const figure = (view: string, block: string) =>
+    `<figure data-view="${view}" data-block="${block}"></figure>`;
   const cards: [string, Widget][] = [
     [
       "projects",
       {
         title: "Project radar",
         accent: "blue",
-        layout:
-          '<p><strong>Release desk</strong> · <output data-count="decision/i1"></output> ready to ship</p><button data-action="decision/i1">Ready to ship</button>',
-        summary: "Track the release and agree on the next decision.",
+        summary:
+          "Two projects on the Friday release path. Which one needs a decision?",
+        layout: figure("lanes", "milestones"),
         blocks: [
-          tasks(
-            "milestones",
-            "Milestones",
-            "Homepage copy ready",
-            "Mobile sign-in verified",
-            "Release approved",
-          ),
-          poll(
-            "decision",
-            "Release decision",
-            "Ship today",
-            "Hold for the mobile fix",
-          ),
+          {
+            type: "tasks",
+            id: "milestones",
+            title: "Friday dependencies",
+            items: [
+              { id: "i1", label: "Website copy", detail: "Homepage approved" },
+              { id: "i2", label: "Mobile sign-in", detail: "Verify the fix" },
+              {
+                id: "i3",
+                label: "Release decision",
+                detail: "Approve rollout",
+              },
+            ],
+          },
         ],
       },
     ],
@@ -84,15 +89,20 @@ export function widgetGallery(now = new Date()) {
       {
         title: "Agent handoff",
         accent: "indigo",
-        summary: "Claim a step and show who owns it.",
+        summary:
+          "Review the search announcement before it goes to the pilot teams.",
+        layout: figure("handoff", "jobs"),
         blocks: [
-          tasks(
-            "jobs",
-            "Hand off work",
-            "Investigate the alert",
-            "Review the fix",
-            "Verify the rollout",
-          ),
+          {
+            type: "tasks",
+            id: "jobs",
+            title: "Search opens to pilot teams today.",
+            items: [
+              { id: "i1", label: "Draft", detail: "Aino" },
+              { id: "i2", label: "Check rollout", detail: "Atlas" },
+              { id: "i3", label: "Approve", detail: "Mika" },
+            ],
+          },
         ],
       },
     ],
@@ -101,13 +111,16 @@ export function widgetGallery(now = new Date()) {
       {
         title: "Release checklist",
         accent: "green",
+        summary: "Record the evidence for Friday’s release, then sign off.",
+        layout: figure("gauge", "release"),
         blocks: [
           tasks(
             "release",
-            "Ready to ship",
+            "Release checks",
             "Approve release notes",
-            "Test both phone sizes",
-            "Approve rollout",
+            "Test small phone",
+            "Test large phone",
+            "Sign off on Friday",
           ),
         ],
       },
@@ -117,8 +130,24 @@ export function widgetGallery(now = new Date()) {
       {
         title: "Practice pickup",
         accent: "amber",
-        summary: "Choose an event to volunteer for a ride.",
-        blocks: [calendar, places],
+        summary:
+          "Practice moved from Töölö to Pasila. Volunteer for the new pickup.",
+        layout: figure("route", "ride"),
+        blocks: [
+          {
+            type: "calendar",
+            id: "ride",
+            title: "Töölö → Pasila",
+            items: [
+              {
+                id: "driver",
+                label: "Pasila rink",
+                date: day(1, now),
+                detail: "18:30 · East entrance",
+              },
+            ],
+          },
+        ],
       },
     ],
     [
@@ -126,15 +155,10 @@ export function widgetGallery(now = new Date()) {
       {
         title: "Cabin packing",
         accent: "teal",
+        summary: "See what’s in the car and who has the cabin keys.",
+        layout: figure("journey", "pack"),
         blocks: [
-          tasks(
-            "pack",
-            "I’ll bring it",
-            "Keys",
-            "Groceries",
-            "Sleeping bags",
-            "First aid kit",
-          ),
+          tasks("pack", "Cabin weekend", "Cabin keys", "Groceries", "Sheets"),
         ],
       },
     ],
@@ -144,16 +168,9 @@ export function widgetGallery(now = new Date()) {
         title: "Club vote",
         accent: "rose",
         summary:
-          "Vote on any entry. Results and participating voters update together.",
-        blocks: [
-          poll(
-            "outings",
-            "Next club outing",
-            "Climbing",
-            "Kayaking",
-            "Board games",
-          ),
-        ],
+          "Choose a day for the 11:00 game. Coordinate your ride in the family chat.",
+        layout: figure("results", "outings"),
+        blocks: [poll("outings", "Game day", "Saturday", "Sunday")],
       },
     ],
     [
