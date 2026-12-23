@@ -333,6 +333,60 @@ it("pins and reads a private widget with a read-only primary and no public fallb
     await close();
   }
 });
+it("publishes a new owner pin and reply with no recipient client and no ready DM reader", async () => {
+  const submitted: string[] = [];
+  const connection = fixtureConnection(async (_url, init) => {
+    const headers = new Headers(init?.headers);
+    expect(headers.get("x-boilstream-topic")).toBe("2");
+    const request_id = headers.get("x-boilstream-request-id")!;
+    submitted.push(request_id);
+    return Response.json({status: "success", rows: 1, request_id, owner_instance: id(300), remaining_ms: 10});
+  });
+  const bind = vi.fn(async () => ({...write(), live: write().live.slice(0, 1)}));
+  const { call, send, close, list } = await open(async () => reply(), {connection, producer: {owner: () => endpoint, bind}});
+  try {
+    await vi.waitFor(async () => expect(await list()).toMatchObject({
+      conversations: expect.arrayContaining([expect.objectContaining({id: dm, ready: false})]),
+    }));
+    expect((await call("open_owner_activity")).structuredContent).toMatchObject({
+      can_reply: true, retained_history: false,
+    });
+    const pin = {channel_id: dm, request_id: "offline-owner-pin", template: "club"};
+    expect((await call("pin_widget", pin)).structuredContent).toMatchObject({receipts: [{status: "accepted"}]});
+    expect((await send("offline-owner-reply")).structuredContent).toMatchObject({receipt: {status: "accepted"}});
+    expect((await call("pin_widget", {...pin, request_id: "edit", replace_root: id(999)})).isError).toBe(true);
+    expect((await call("pin_widget", {...pin, channel_id: general})).isError).toBe(true);
+    expect(submitted).toHaveLength(2);
+  } finally { await close(); }
+});
+
+it("recovers a socket replacement during bodyless admission and submits both DMs exactly once", async () => {
+  const auth = fixtureAuthority(grant);
+  const target = rows()[1];
+  const signal = new AbortController().signal;
+  const old = fixtureConnection(vi.fn())();
+  const ids: string[] = [];
+  const next = fixtureConnection(async (_url, init) => {
+    const request_id = new Headers(init?.headers).get("x-boilstream-request-id")!;
+    ids.push(request_id);
+    return Response.json({status: "success", rows: 1, request_id, owner_instance: id(300), remaining_ms: 10});
+  })();
+  let active = old;
+  auth.bind.mockImplementation(async socket => {
+    if (socket === old) active = next;
+    return write();
+  });
+  const writer = boundAccess(grant, session, auth, () => active, signal, () => target, "owner_send");
+  const requests = [id(80), id(81)];
+  const result = await Promise.all(requests.map(requestId => writer.send({
+    requestId, bytes: new Uint8Array([1]), rows: 1, signal, active: () => true,
+  })));
+  expect(result).toEqual([true, true]);
+  expect(auth.bind.mock.calls.map(([connection]) => connection)).toEqual([old, next]);
+  expect(old.fetch).not.toHaveBeenCalled();
+  expect(ids.sort()).toEqual(requests);
+});
+
 it("leaves ambiguous pair access unavailable without a provisioning request", async () => {
   const { auth, list, send, call, close } = await open(
     async () => reply(),
@@ -766,13 +820,13 @@ it("repairs a refused private binding and never replays the DM", async () => {
   } finally { await close(); }
 });
 
-it("shares temporary setup retries before dispatching independent private writes", async () => {
+it.each([500, 503])("shares temporary HTTP %i setup retries before dispatching independent private writes", async status => {
   const signal = new AbortController().signal;
   const target = rows()[1];
   const auth = fixtureAuthority(grant);
   auth.bind
     .mockRejectedValueOnce(
-      new SessionFailure("transport_unavailable", 503, "bind"),
+      new SessionFailure("session_unavailable", status, "bind"),
     )
     .mockResolvedValue(write());
   const fetch = vi.fn(async (_url: unknown, init?: RequestInit) =>

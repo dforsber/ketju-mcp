@@ -141,6 +141,7 @@ export function prepareOwnerActivity(
   valid: () => boolean,
   lifetime: AbortSignal,
   canReply: boolean,
+  retainedHistory: boolean,
 ) {
   let subscribed: string | undefined;
   server.registerTool(
@@ -204,6 +205,7 @@ export function prepareOwnerActivity(
         owner_id: grant.owner,
         persona_id: grant.persona,
         can_reply: canReply,
+        retained_history: retainedHistory,
       };
       return {
         structuredContent: data,

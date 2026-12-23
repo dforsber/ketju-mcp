@@ -275,7 +275,7 @@ export function openDelegatedReader(
     },
   );
   if (conversations)
-    prepareOwnerActivity(server, grant, conversations, client, valid, lifetime.signal, !!(producer.ownerSend && ownerWriter));
+    prepareOwnerActivity(server, grant, conversations, client, valid, lifetime.signal, !!(producer.ownerSend && ownerWriter), !!authority.ownerHistory);
   if (conversations && producer.ownerSend && ownerWriter)
     attachOwnerMessage(
       server,

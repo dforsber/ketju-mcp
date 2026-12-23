@@ -6,7 +6,7 @@ import { BoundWriteFailure } from "../stream/transport";
 export class Refused extends Error {}
 export const batchLimit = 16;
 type Reason = import("./session-cache").SessionFailure["reason"];
-type Submission = boolean | "not_sent" | { reason: Reason; httpStatus?: number };
+type Submission = boolean | "not_sent" | { reason: Reason; httpStatus?: number; operation?: string };
 function writeCode(error: BoundWriteFailure) {
   if (error.denial) return error.denial;
   if (error.failure !== "http") return error.failure;
@@ -28,6 +28,7 @@ type Receipt = {
   reason?: Reason;
   failure?: BoundWriteFailure["failure"];
   http_status?: number;
+  operation?: string;
   denial?: BoundWriteFailure["denial"];
   code?: string;
   event_id?: string;
@@ -118,7 +119,7 @@ export class Outbox {
               event_id: fresh[0].event.event_id,
               failed_at: new Date().toISOString(),
             }),
-            ...(typeof accepted === "object" && { reason: accepted.reason, code: accepted.reason, ...(accepted.httpStatus && {http_status:accepted.httpStatus}) }),
+            ...(typeof accepted === "object" && { reason: accepted.reason, code: accepted.reason, ...(accepted.httpStatus && {http_status:accepted.httpStatus}), ...(accepted.operation && {operation:accepted.operation, failed_at:new Date().toISOString()}) }),
             status:
               accepted === "not_sent" || typeof accepted === "object"
                 ? "not_sent"
@@ -162,7 +163,7 @@ export class Outbox {
       );
     } catch (error) {
       // The write may have reached its owner. Never replay it here.
-      if (error instanceof SessionFailure) accepted = { reason: error.reason, httpStatus:error.httpStatus };
+      if (error instanceof SessionFailure) accepted = { reason: error.reason, httpStatus: error.httpStatus, operation: error.operation };
       else if (error instanceof BoundWriteFailure) failure = error;
     } finally {
       for (const job of jobs) {

@@ -1,4 +1,7 @@
-import type { Http2Connection } from "boilstream-consumer/native";
+import {
+  Http2TransportError,
+  type Http2Connection,
+} from "boilstream-consumer/native";
 import { TemporaryCredentialError } from "boilstream-consumer";
 import { retryAdmission } from "./admission-retry";
 import { z } from "zod";
@@ -69,7 +72,7 @@ export function boundAccess(
     target: Destination;
     request?: string;
     until: number;
-    ready: Promise<z.infer<typeof receipt>>;
+    proof: z.infer<typeof receipt>;
   };
   let binding: Binding | undefined;
   const authorized = (b: Binding) =>
@@ -80,78 +83,128 @@ export function boundAccess(
     Date.now() < grant.expires;
   const current = (b: Binding) =>
     b === binding && authorized(b) && Date.now() < b.until;
-  function setup() {
+  const transientConnection = (error: unknown) =>
+    error instanceof Http2TransportError &&
+    [
+      "connection_closed",
+      "connection_retired",
+      "connection_failed",
+      "connection_timeout",
+      "stream_closed",
+      "stream_failed",
+      "stream_aborted",
+    ].includes(error.code);
+  let pending:
+    | {
+        target: Destination;
+        origin: string;
+        request?: string;
+        ready: Promise<Binding>;
+      }
+    | undefined;
+  async function setup(): Promise<Binding> {
     const target = destination(),
       request = approval?.(),
       origin = authority.owner();
-    if (
-      signal.aborted ||
-      !target ||
-      !origin ||
-      (approval && !request) ||
-      Date.now() >= grant.expires
-    )
+    if (signal.aborted || !target || !origin || (approval && !request))
       throw new SessionFailure("session_unavailable");
-    const connection = connect(origin);
-    if (binding && binding.connection === connection && current(binding))
-      return binding;
+    if (Date.now() >= grant.expires) throw new SessionFailure("grant_expired");
+    if (
+      pending &&
+      pending.target === target &&
+      pending.origin === origin &&
+      pending.request === request
+    )
+      return pending.ready;
+    if (binding && current(binding)) {
+      try {
+        if (binding.connection === connect(origin)) return binding;
+      } catch (error) {
+        if (!transientConnection(error)) throw error;
+      }
+    }
     const op: Operation = request
       ? { op: "post", request }
       : operation === "owner_send"
         ? { op: "owner_send" }
         : { op: "live", conversations: operation === "conversations" };
     const setupSignal = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
+    const check = () => {
+      setupSignal.throwIfAborted();
+      if (
+        destination() !== target ||
+        approval?.() !== request ||
+        authority.owner() !== origin
+      )
+        throw new SessionFailure("scope_mismatch");
+      if (Date.now() >= grant.expires)
+        throw new SessionFailure("grant_expired");
+    };
+    // Only the bodyless binding is retried. Obtain the current physical H2
+    // connection on each attempt and share that setup among this caller's streams.
     const ready = retryAdmission(
       async () => {
+        check();
+        const connection = connect(origin);
+        const raw = await authority.bind(connection, session, op, setupSignal);
+        check();
+        const parsed = receipt.safeParse(raw);
+        if (!parsed.success)
+          throw new SessionFailure("protocol_error", undefined, "bind");
+        const proof = parsed.data;
         if (
-          destination() !== target ||
-          approval?.() !== request ||
-          authority.owner() !== origin ||
-          Date.now() >= grant.expires ||
-          connect(origin) !== connection
+          proof.operation !== (writable ? "ingest" : "live") ||
+          proof.session !== session ||
+          proof.channel !== target.channel ||
+          proof.topic !== target.topic ||
+          new Set(proof.live.map((r) => r.topic)).size !== proof.live.length ||
+          new Set(proof.live.map((r) => r.channel)).size !==
+            proof.live.length ||
+          proof.until <= Date.now() ||
+          proof.until > grant.expires ||
+          (["grant", "catalog", "tenant", "persona", "owner"] as const).some(
+            (k) => proof[k] !== grant[k],
+          )
         )
-          throw new SessionFailure("session_unavailable");
-        return authority.bind(connection, session, op, setupSignal);
+          throw new SessionFailure("protocol_error");
+        if (connect(origin) !== connection)
+          throw new Http2TransportError("connection_retired");
+        return { connection, target, request, until: proof.until, proof };
       },
       setupSignal,
       undefined,
       (error) =>
-        error instanceof SessionFailure &&
-        error.operation === "bind" &&
-        [502, 503, 504].includes(error.httpStatus ?? 0),
-    ).then((raw) => {
-      const b = receipt.parse(raw);
-      if (
-        b.operation !== (writable ? "ingest" : "live") ||
-        b.session !== session ||
-        new Set(b.live.map((x) => x.topic)).size !== b.live.length ||
-        new Set(b.live.map((x) => x.channel)).size !== b.live.length ||
-        b.channel !== target.channel ||
-        b.topic !== target.topic ||
-        b.until <= Date.now() ||
-        b.until > grant.expires ||
-        (["grant", "catalog", "tenant", "persona", "owner"] as const).some(
-          (k) => b[k] !== grant[k],
-        )
-      )
-        throw new SessionFailure("session_unavailable");
-      next.until = b.until;
-      return b;
-    });
-    const next = { connection, target, request, ready, until: grant.expires };
-    binding = next;
-    void ready.catch(() => {
-      if (binding === next) binding = undefined;
-    });
-    return next;
+        transientConnection(error) ||
+        (error instanceof SessionFailure &&
+          error.operation === "bind" &&
+          [500, 502, 503, 504].includes(error.httpStatus ?? 0)),
+    );
+    const flight = { target, origin, request, ready };
+    pending = flight;
+    flight.ready = ready
+      .then((bound) => {
+        if (pending !== flight) throw new SessionFailure("scope_mismatch");
+        binding = bound;
+        return bound;
+      })
+      .catch((error) => {
+        if (setupSignal.aborted && !signal.aborted)
+          throw new SessionFailure("request_timeout", undefined, "bind");
+        if (transientConnection(error))
+          throw new SessionFailure("transport_unavailable", undefined, "bind");
+        throw error;
+      })
+      .finally(() => {
+        if (pending === flight) pending = undefined;
+      });
+    return flight.ready;
   }
   return {
     reader(scope: Destination): import("../stream/history").BoundReader {
       return async ({ signal: dial, unauthorized }) => {
         if (unauthorized || dial.aborted)
           throw new SessionFailure("session_unavailable");
-        const bound = setup();
-        const proof = await bound.ready.catch((error) => {
+        const bound = await setup().catch((error) => {
           if (
             error instanceof SessionFailure &&
             error.reason === "transport_unavailable"
@@ -159,7 +212,7 @@ export function boundAccess(
             throw new TemporaryCredentialError();
           throw error;
         });
-        const row = proof.live.find(
+        const row = bound.proof.live.find(
           (r) => r.channel === scope.channel && r.topic === scope.topic,
         );
         if (
@@ -176,16 +229,14 @@ export function boundAccess(
     prepare() {
       if (!authority.owner() || !destination() || (approval && !approval()))
         return;
-      try {
-        setup();
-      } catch {
-        /* Live reads have independent permission. */
-      }
+      void setup().catch(() => {
+        /* Reads have independent permission. */
+      });
     },
     async assetControl(signal: AbortSignal) {
       if (!writable) throw new SessionFailure("session_unavailable");
-      const bound = setup(),
-        proof = await bound.ready;
+      const bound = await setup(),
+        proof = bound.proof;
       if (!proof.topic_assets || proof.operation !== "ingest")
         throw Error("Server has no bound asset grant");
       const active = () =>
@@ -220,8 +271,7 @@ export function boundAccess(
       if (!writable) throw new SessionFailure("session_unavailable");
       let bound: Binding;
       try {
-        bound = setup();
-        await bound.ready;
+        bound = await setup();
       } catch (error) {
         // Nothing has been submitted. An authorization failure must never
         // downgrade a negotiated connection to another sending path.
@@ -258,11 +308,9 @@ export function boundAccess(
         ) {
           binding = undefined;
           if (error.denial === "binding_required" && authorized(bound)) {
-            try {
-              setup();
-            } catch {
-              // Later independent requests can still establish a binding.
-            }
+            void setup().catch(() => {
+              /* A later request can bind again. */
+            });
           }
         }
         throw error;

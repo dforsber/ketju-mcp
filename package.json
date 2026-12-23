@@ -1,6 +1,6 @@
 {
   "name": "ketju-mcp",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Connect locally running AI agents to Ketju chat over MCP and BoilStream HTTP/2",
   "license": "MIT",
   "repository": {

@@ -194,18 +194,13 @@ export function attachOwnerMessage(
         events.map((e) => ({ ...e, channel_id: channel })),
         { workspaceId: grant.catalog, channelId: channel },
       );
-    try {
-      return await writer.send({
+    return writer.send({
         requestId: events[0].event_id,
         bytes: encode(target.channel),
         rows: events.length,
         signal,
         active,
-      });
-    } catch (error) {
-      if (error instanceof SessionFailure) return { reason: error.reason };
-      throw error;
-    }
+    });
   }, 1); // Private sends are independent single-message calls.
   let stamp = 0n;
   slot.send = (message, signal) => {

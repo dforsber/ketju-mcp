@@ -653,7 +653,9 @@ export function agentServer(
   readers.current.widgetRoot = widgetState;
   readers.current.writeWidget = (channel, requestId, body, parent, signal) =>
     guarded(async () => {
-      current(channel);
+      // Fresh owner-DM pins use the approved writer independently of the read
+      // stream. Mutations of existing widgets still require their live state.
+      if (parent || conversations?.owner()?.channel !== channel) current(channel);
       if (conversations?.owner()?.channel === channel) {
         const send = prepareOwnerMessage(server).send;
         if (!send) throw new Refused("Owner DM writer unavailable.");
