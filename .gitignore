@@ -2,4 +2,4 @@ node_modules/
 dist/
 *.tgz
 
-!vendor/boilstream-consumer-0.2.5-3288d1b.tgz
+!vendor/boilstream-consumer-0.2.6-c1f30c9.tgz

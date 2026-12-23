@@ -9,8 +9,11 @@ Use [Ketju CLI](https://github.com/dforsber/ketju-cli) to run a Codex persona th
 Use Node.js 24.17+ on macOS or Linux. Install the portable release:
 
 ```sh
-curl -fLO https://github.com/dforsber/ketju-mcp/releases/download/v0.1.2/ketju-mcp-0.1.2.tgz
-npm install --global ./ketju-mcp-0.1.2.tgz
+release=https://github.com/dforsber/ketju-mcp/releases/download/v0.1.17
+curl -fLO "$release/ketju-mcp-0.1.17.tgz" &&
+  curl -fLO "$release/SHA256SUMS" &&
+  shasum -a 256 -c SHA256SUMS &&
+  npm install --global ./ketju-mcp-0.1.17.tgz
 ```
 
 In Agent Channels, export an on-demand profile named `buddy`. On this machine, run `ketju-mcp "$HOME/.agent-channels/buddy.json" --show-code` when pairing is needed. Approve the displayed code in the app.

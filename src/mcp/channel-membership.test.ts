@@ -102,3 +102,40 @@ it.each(["next_owner_activity", "next_channel_activity"] as const)(
     expect(listeners.size).toBe(0);
   },
 );
+
+it("shares one index for a burst and preserves complete Unicode characters in private activity", async () => {
+  const life = new AbortController();
+  const server = new McpServer({ name: "room", version: "1" });
+  const reader = new Client({ name: "runner", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  let reads = 0;
+  const rows = Array.from({ length: 1000 }, (_, i) => ({
+    get message_id() { reads++; return String(i); },
+    channel_id: "test", sender_id: "actor", sender_name: "a".repeat(127) + "🎄",
+    body: i === 0 ? "x".repeat(8191) + "🎄" : "hello",
+    source: { attributes: new Map(), event_type: "message.created", event_id: String(i) },
+  })) as unknown as import("../model").Message[];
+  let visible = rows;
+  const notify = channelActivity(server, "test", () => visible, () => true, life.signal, "next_owner_activity");
+  const next = async () => (await reader.callTool({ name: "next_owner_activity", arguments: {} }))
+    .structuredContent as {messages: { body:string; sender_name:string; truncated?: boolean }[]; dropped:number};
+  try {
+    await server.connect(a);
+    await reader.connect(b);
+    rows.slice(0, 100).forEach(notify);
+    reads = 0;
+    const first = await next();
+    expect(first.messages[0]).toMatchObject({
+      body: "x".repeat(8191), sender_name: "a".repeat(127), truncated: true,
+    });
+    for (let i = 0; i < 3; i++) expect((await next()).messages).toHaveLength(25);
+    expect(reads).toBeLessThanOrEqual(rows.length + 100);
+    notify(rows[0]);
+    visible = rows.slice(1);
+    expect(await next()).toMatchObject({messages: [], dropped: 1});
+  } finally {
+    life.abort();
+    await reader.close();
+    await server.close();
+  }
+});

@@ -1,3 +1,5 @@
+import { textPrefix } from "../unicode";
+import { messagesById } from "./projection-index";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { channelActivity } from "./channel-activity";
 import { z } from "zod";
@@ -53,14 +55,23 @@ export function threadParticipation(persona: string, channel: string, rows: () =
     if (row.channel_id === channel && row.sender_id === persona && !row.deleted)
       remember(row.reply_to || row.message_id);
   }
+  const participation = new WeakMap<readonly Message[], Set<string>>();
   function follows(row: Message) {
     if (!row.reply_to || row.channel_id !== channel || row.sender_id === persona ||
         row.sender_kind !== "human" || row.deleted || row.source?.event_type !== "message.created" ||
         row.source.attributes.has("agent.name")) return false;
     if (roots.has(row.reply_to)) return true;
     // A catch-up page may already contain the persona's earlier contribution.
-    const found = rows().some(m => !m.deleted && m.channel_id === channel &&
-      m.sender_id === persona && (m.reply_to || m.message_id) === row.reply_to);
+    const current = rows();
+    let contributions = participation.get(current);
+    if (!contributions) {
+      contributions = new Set();
+      participation.set(current, contributions);
+      for (const m of current)
+        if (!m.deleted && m.channel_id === channel && m.sender_id === persona)
+          contributions.add(m.reply_to || m.message_id);
+    }
+    const found = contributions.has(row.reply_to);
     if (found) remember(row.reply_to);
     return found;
   }
@@ -116,7 +127,7 @@ export function prepareMentions(server: McpServer, config: DeviceConfig) {
         channel_id: config.channel,
         messages: messages.map((row) => ({
           id: row.message_id,
-          body: row.body.slice(0, 8192),
+          body: textPrefix(row.body, 8192),
           truncated: row.body.length > 8192,
           sender_id: row.sender_id,
           sender_verified: false,
@@ -165,7 +176,8 @@ export function prepareMentions(server: McpServer, config: DeviceConfig) {
     live = () => {
       const view = client.getSnapshot().channels[grant.channel];
       if (!valid() || !view || view.status !== "live" || signal.aborted) return;
-      const rows = new Map(view.messages.map((row) => [row.message_id, row]));
+      if (!pending.size) return [];
+      const rows = messagesById(view.messages);
       const found: Message[] = [];
       for (const [id, event] of pending) {
         const row = rows.get(id);

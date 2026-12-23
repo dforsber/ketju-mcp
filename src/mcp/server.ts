@@ -1,3 +1,5 @@
+import { textPrefix } from "../unicode";
+import { messagesById } from "./projection-index";
 import { readerFailure } from "./channel-activity";
 import { appContract } from "../widgets/authoring";
 import { acceptsAction, widgetRows } from "../widgets/protocol";
@@ -103,7 +105,7 @@ function project(m: Message, arrival = false) {
     sent_at: m.sent_at,
     thread_root: m.reply_to || undefined,
     reply_to: m.source?.reply_to_id ?? undefined,
-    body: m.body.slice(0, 8192),
+    body: textPrefix(m.body, 8192),
     ...(m.source?.attachments.length && !m.deleted ? {
       images: imageRefs(m).map(f => ({asset_id: f.attachment_id, name: f.name, mime_type: f.mime_type})),
       media: m.source.attachments.filter(f => f.storage_ref === "asset:" + f.attachment_id && f.size_bytes > 0n && f.size_bytes <= BigInt(attachmentLimits.fileBytes)).map(f => ({
@@ -151,7 +153,7 @@ class Inbox {
     for (const wake of this.waiters) wake(true);
   }
   private previous?: readonly Message[];
-  private byId = new Map<string, Message>();
+  private byId: ReadonlyMap<string, Message> = new Map();
   private changes: {
     cursor: string;
     id: string;
@@ -159,42 +161,36 @@ class Inbox {
     row?: Message;
     removed?: boolean;
   }[] = [];
+  private latest = new Map<string, { row?: Message }>();
   private base: string = randomUUID();
   update(rows: readonly Message[]) {
     if (rows === this.previous) return;
     const previousCursor = this.changes.at(-1)?.cursor;
-    const current = new Map<string, Message>();
-    for (const row of rows) {
-      const id = row.message_id;
-      current.set(id, row);
-      if (this.previous && this.byId.get(id) !== row)
-        this.changes.push({
-          cursor: randomUUID(),
-          id,
-          sender: row.sender_id,
-          row,
-        });
+    const current = messagesById(rows);
+    for (const [id, row] of current) {
+      if (this.previous && this.byId.get(id) !== row) {
+        const prior = this.latest.get(id);
+        if (prior) prior.row = undefined;
+        const change = { cursor: randomUUID(), id, sender: row.sender_id, row };
+        this.latest.set(id, change);
+        this.changes.push(change);
+      }
     }
-    // A row can leave the projection because of a delete or window eviction.
-    // Notify agents that it disappeared without claiming why or retaining text.
-    for (const [id, old] of this.byId)
-      if (!current.has(id))
-        this.changes.push({
-          cursor: randomUUID(),
-          id,
-          sender: old.sender_id,
-          removed: true,
-        });
+    for (const [id, old] of this.byId) {
+      if (current.has(id)) continue;
+      const prior = this.latest.get(id);
+      if (prior) prior.row = undefined;
+      this.latest.delete(id);
+      this.changes.push({ cursor: randomUUID(), id, sender: old.sender_id, removed: true });
+    }
     this.byId = current;
     this.previous = rows;
-    if (this.changes.length > 512)
-      this.base = this.changes
-        .splice(0, this.changes.length - 512)
-        .at(-1)!.cursor;
-    // Edits, deletions and eviction cannot expose prior content via old cursors.
-    for (const entry of this.changes)
-      if (entry.row && current.get(entry.id) !== entry.row)
-        entry.row = undefined;
+    if (this.changes.length > 512) {
+      const expired = this.changes.splice(0, this.changes.length - 512);
+      this.base = expired.at(-1)!.cursor;
+      for (const entry of expired)
+        if (this.latest.get(entry.id) === entry) this.latest.delete(entry.id);
+    }
     if (this.changes.at(-1)?.cursor !== previousCursor)
       for (const wake of this.waiters) wake(false);
   }
@@ -589,12 +585,8 @@ export function agentServer(
       // Preserve source order when a whole group shares one millisecond.
       const now = BigInt(Date.now()) * 1000n;
       stamp = now > stamp ? now : stamp + 1n;
-      const parent = input.reply_to
-        ? view.messages.find(
-            (m) => m.message_id === input.reply_to && !m.deleted,
-          )
-        : undefined;
-      if (input.reply_to && !parent)
+      const parent = input.reply_to ? messagesById(view.messages).get(input.reply_to) : undefined;
+      if (input.reply_to && (!parent || parent.deleted))
         throw new Refused("Reply target unavailable in this conversation.");
 
       const attributes = attachSpell(

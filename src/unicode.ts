@@ -10,3 +10,11 @@ export function isWellFormedText(value: string): boolean {
   }
   return true;
 }
+
+// Protocol limits count UTF-16 code units. A dangling high surrogate would
+// make the entire JSON frame unreadable by strict clients.
+export function textPrefix(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const last = text.charCodeAt(limit - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit);
+}

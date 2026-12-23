@@ -1,3 +1,5 @@
+import { textPrefix } from "../unicode";
+import { messagesById } from "./projection-index";
 import { readWidget } from "../widgets/protocol";
 // One waiting local host per subscription. Retain identifiers only, then
 // recheck the authorized projection before disclosing each new live message.
@@ -89,24 +91,20 @@ export function channelActivity(
       if (reason) return unavailable(reason);
       const rows = view();
       if (!rows || lifetime.aborted || signal.aborted) return unavailable();
-      const byId =
-        pending.size > 1
-          ? new Map(rows.map((row) => [row.message_id, row]))
-          : undefined;
+      const byId = pending.size ? messagesById(rows) : undefined;
       const messages = [];
       for (const [id, event] of pending) {
         pending.delete(id);
-        const row = byId
-          ? byId.get(id)
-          : rows.find((row) => row.message_id === id);
+        const row = byId?.get(id);
         if (!row) { dropped++; continue; }
         if (row.deleted || row.source?.event_id !== event) continue;
         messages.push({
           id,
           sender_id: row.sender_id,
-          sender_name: row.sender_name.slice(0, 128),
+          sender_name: textPrefix(row.sender_name, 128),
           sender_kind: agentTag(row.source, "name") ? "agent" : row.sender_kind,
-          body: row.body.slice(0, 8192),
+          body: textPrefix(row.body, 8192),
+          ...(row.body.length > 8192 && { truncated: true }),
           ...(readWidget(row.body, !!row.reply_to) && {widget_thread: row.reply_to || id}),
           mentioned: addressed(row),
           spoken_locale: spokenLocale(row),
@@ -135,9 +133,10 @@ export function channelActivity(
     // Keep references through bursts up to the authorized projection window.
     // Prune against that window in batches; delivery still validates edits and deletions.
     if (pending.size >= pruneAt) {
-      const visible = new Set(view()?.map(message => message.message_id));
+      const rows = view();
+      const visible = rows && messagesById(rows);
       for (const id of pending.keys()) {
-        if (visible.has(id)) continue;
+        if (visible?.has(id)) continue;
         pending.delete(id);
         dropped++;
       }
