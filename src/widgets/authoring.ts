@@ -69,6 +69,7 @@ export const appContract = {
   operations: {
     pin_widget:
       "Create with {channel_id,request_id,definition}. To revise your own definition append {replace_root:message_id} to that call. Preserve stable block/item IDs and their meanings.",
+    set_widget_pin: "Append a room placement change to the original thread with message_id and pinned. A re-pin keeps all existing app state.",
     act_on_widget:
       "Append {channel_id,request_id,message_id,action:{block,item,active,value?}}. A toggle sets or withdraws only the sender's selection. An app text field sets a shared value (1–200 characters); active=false without value clears it.",
     read_widget:
@@ -144,6 +145,8 @@ export function channelApps(callTool: Call, channelId: string) {
         replace_root: root,
         request_id: requestId,
       }),
+    setPinned: (root: string, pinned: boolean, requestId: string) =>
+      call("set_widget_pin", { message_id: root, pinned, request_id: requestId }),
     dispatch: (root: string, action: WidgetAction, requestId: string) =>
       call("act_on_widget", {
         message_id: root,

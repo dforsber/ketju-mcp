@@ -106,9 +106,10 @@ export function acceptsAction(block: Block | undefined, action: WidgetAction) {
     action.value === undefined && (block?.type !== "game" || action.active)
   );
 }
-const unpin = z.strictObject({ pinned: z.literal(false) });
+const placement = z.strictObject({ pinned: z.boolean() });
+export const repinBody = widgetPrefix + '{"pinned":true}';
 export function widgetBody(
-  value: Widget | WidgetAction | WidgetUpdate | { pinned: false },
+  value: Widget | WidgetAction | WidgetUpdate | { pinned: boolean },
 ) {
   const body = widgetPrefix + JSON.stringify(value);
   if (body.length > 4000) throw Error("Widget exceeds 4000 characters");
@@ -118,10 +119,13 @@ export function readWidget(text: string, reply: boolean) {
   if (!text.startsWith(widgetPrefix) || text.length > 4000) return;
   try {
     const data: unknown = JSON.parse(text.slice(widgetPrefix.length));
+    // Placement ordering in the bounded history index uses this canonical
+    // wire representation. The SDK and all room controls emit it.
+    if (reply && (data as {pinned?: unknown} | null)?.pinned === true && text !== repinBody) return;
     return reply
       ? (action.safeParse(data).data ??
           widgetUpdate.safeParse(data).data ??
-          unpin.safeParse(data).data)
+          placement.safeParse(data).data)
       : widgetDefinition.safeParse(data).data;
   } catch {
     return;
@@ -187,18 +191,27 @@ export function widgetBoards(
       if (group) group.push(row);
       else children.set(row.reply_to, [row]);
     }
+  // Slot order follows initial pins and explicit re-pins. Removing a pin
+  // leaves its slot empty until a participant pins another app.
+  const positions = new Map(roots.map(root => [root.message_id, { at: root.sent_at, on: true }]));
+  for (const row of sorted) {
+    if (!row.reply_to) continue;
+    const position = positions.get(row.reply_to);
+    const change = readWidget(row.body, true);
+    if (!position || !change || !("pinned" in change)) continue;
+    position.on = change.pinned;
+    if (change.pinned) position.at = row.sent_at;
+  }
+  roots.sort((a, b) => compare(positions.get(a.message_id)!.at, positions.get(b.message_id)!.at)
+    || compare(a.message_id, b.message_id));
   const boards = [];
   let seen = 0;
   for (let n = roots.length - 1; n >= 0 && (archive || seen < pinLimit); n--) {
-    const root = roots[n],
-      initial = readWidget(root.body, false);
-    let spec = initial;
+    const root = roots[n];
+    let spec = readWidget(root.body, false);
     if (!spec || !("blocks" in spec)) continue;
-    seen++;
     const changes = children.get(root.message_id) ?? [];
-    const pinned =
-      seen <= pinLimit &&
-      !changes.some((r) => "pinned" in (readWidget(r.body, true) ?? {}));
+    const pinned = ++seen <= pinLimit && positions.get(root.message_id)!.on;
     if (!archive && !pinned) continue;
     // The first author definition to set a timer fixes its deadline. Reopening,
     // reordering or renaming an option must never start another voting period.

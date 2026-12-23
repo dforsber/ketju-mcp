@@ -847,6 +847,19 @@ function prepareWidgetTools(server: McpServer) {
     },
   );
   server.registerTool(
+    "set_widget_pin",
+    {
+      description: "Pin an existing app back above chat, or unpin it. Use its original message_id and exact writable conversation. Votes, deadlines and thread history stay with the original app. Do not retry an uncertain receipt.",
+      inputSchema: z.strictObject({channel_id: id, message_id: id, request_id: label, pinned: z.boolean()}),
+      annotations: {readOnlyHint: false},
+    },
+    ({channel_id, message_id, request_id, pinned}, extra) => {
+      const send = readers.current?.writeWidget;
+      if (!send) return guarded(async () => { throw new Refused("Widget writer unavailable."); });
+      return send(channel_id, request_id, widgetBody({pinned}), message_id, extra.signal);
+    },
+  );
+  server.registerTool(
     "act_on_widget",
     {
       description:

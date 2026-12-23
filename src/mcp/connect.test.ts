@@ -412,6 +412,7 @@ it.each([true, false])(
         "widget_catalog",
         "read_widget",
         "pin_widget",
+        "set_widget_pin",
         "act_on_widget",
       ]);
       expect((await request()).isError).toBe(true);

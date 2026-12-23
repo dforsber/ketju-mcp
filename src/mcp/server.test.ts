@@ -234,6 +234,7 @@ it("exchanges typed requests and threaded results across independent MCP clients
     "widget_catalog",
     "read_widget",
     "pin_widget",
+    "set_widget_pin",
     "act_on_widget",
   ]);
   const start = (await b.read()).structuredContent!.cursor;
