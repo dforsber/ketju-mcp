@@ -70,3 +70,35 @@ it("delivers live roster changes separately and retires buffered identities on r
   }
   expect(listeners.size).toBe(0);
 });
+
+it.each(["next_owner_activity", "next_channel_activity"] as const)(
+  "wakes the parked %s call on a terminal read failure and distinguishes refusal", async name => {
+    const life = new AbortController();
+    const server = new McpServer({ name: "room", version: "1" });
+    const reader = new Client({ name: "runner", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    let status = "live", notice = "";
+    const listeners = new Set<() => void>();
+    const client = {
+      subscribe(fn: () => void) { listeners.add(fn); return () => listeners.delete(fn); },
+      getSnapshot: () => ({ channels: { test: { status, notice } } }),
+    } as unknown as ChatClient;
+    channelActivity(server, "test", () => status === "live" ? [] : undefined, () => false, life.signal, name, undefined, client);
+    try {
+      await server.connect(a);
+      await reader.connect(b);
+      const waiting = reader.callTool({ name, arguments: {} });
+      await new Promise(resolve => setImmediate(resolve));
+      status = "error"; notice = "connectionInterrupted";
+      listeners.forEach(fn => fn());
+      expect(await waiting).toMatchObject({ isError: true, structuredContent: { reason: "transport_unavailable" } });
+      notice = "connectionRefused";
+      expect(await reader.callTool({ name, arguments: {} })).toMatchObject({ isError: true, structuredContent: { reason: "permission_denied" } });
+    } finally {
+      life.abort();
+      await reader.close();
+      await server.close();
+    }
+    expect(listeners.size).toBe(0);
+  },
+);

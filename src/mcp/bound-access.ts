@@ -90,6 +90,8 @@ export function boundAccess(
       "connection_retired",
       "connection_failed",
       "connection_timeout",
+      "request_timeout",
+      "stream_refused",
       "stream_closed",
       "stream_failed",
       "stream_aborted",
@@ -207,7 +209,8 @@ export function boundAccess(
         const bound = await setup().catch((error) => {
           if (
             error instanceof SessionFailure &&
-            error.reason === "transport_unavailable"
+            (error.reason === "transport_unavailable" || error.reason === "request_timeout" ||
+              (error.operation === "bind" && [500, 502, 503, 504].includes(error.httpStatus ?? 0)))
           )
             throw new TemporaryCredentialError();
           throw error;

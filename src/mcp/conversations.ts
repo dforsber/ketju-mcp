@@ -145,7 +145,9 @@ export function retainedConversations(
       apply(topics);
     } catch (error) {
       failure =
-        error instanceof SessionFailure ? error.reason : "session_unavailable";
+        error instanceof SessionFailure && [500, 502, 503, 504].includes(error.httpStatus ?? 0)
+          ? "transport_unavailable"
+          : error instanceof SessionFailure ? error.reason : "session_unavailable";
     }
   }
   let flight: Promise<void> | undefined;

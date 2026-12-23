@@ -1,3 +1,4 @@
+import { readerFailure } from "./channel-activity";
 import { appContract } from "../widgets/authoring";
 import { acceptsAction, widgetRows } from "../widgets/protocol";
 import { attachmentLimits } from "../chat/attachment-limits";
@@ -459,6 +460,7 @@ export function agentServer(
             name: v.channel.name,
             kind: v.channel.kind,
             ready: inboxes.has(v.channel.id),
+            ...(readerFailure(v) && { reader_error: readerFailure(v) }),
             ...(conversations && {
               role: conversations.roles.get(v.channel.id) ?? "primary",
               ...(conversations.owner()?.channel === v.channel.id && {

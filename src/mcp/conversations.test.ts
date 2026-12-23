@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { TemporaryCredentialError } from "boilstream-consumer";
 import { expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -358,6 +359,21 @@ it("publishes a new owner pin and reply with no recipient client and no ready DM
     expect((await call("pin_widget", {...pin, channel_id: general})).isError).toBe(true);
     expect(submitted).toHaveLength(2);
   } finally { await close(); }
+});
+
+it("keeps a timed-out read binding retryable and shares its recovered socket", async () => {
+  const auth = fixtureAuthority(grant);
+  const target = rows()[1];
+  const signal = new AbortController().signal;
+  auth.bind.mockRejectedValueOnce(new SessionFailure("request_timeout", undefined, "bind"))
+    .mockResolvedValue(write());
+  const binding = boundAccess(grant, session, auth, fixtureConnection(vi.fn()), signal, () => target, "owner_send");
+  const dial = {signal, unauthorized: false};
+  await expect(binding.reader(target)(dial)).rejects.toBeInstanceOf(TemporaryCredentialError);
+  const [owner, general] = await Promise.all([binding.reader(target)(dial), binding.reader(rows()[2])(dial)]);
+  expect(owner.connection).toBe(general.connection);
+  expect(auth.bind).toHaveBeenCalledTimes(2);
+  await expect(binding.reader(target)({...dial, unauthorized: true})).rejects.toBeInstanceOf(SessionFailure);
 });
 
 it("recovers a socket replacement during bodyless admission and submits both DMs exactly once", async () => {

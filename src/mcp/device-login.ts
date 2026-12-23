@@ -836,7 +836,11 @@ export async function deviceLogin(
       producer,
       conversations: conversations
         ? (session: string, life: AbortSignal) =>
-            request({ op: "conversations", session, acquisition }, life)
+            request({ op: "conversations", session, acquisition }, life).catch(error => {
+              if (error instanceof LostResponse)
+                throw new SessionFailure("transport_unavailable", undefined, "conversations");
+              throw error;
+            })
         : undefined,
       remembered: canRequest && remembered,
       get postingRequest() {

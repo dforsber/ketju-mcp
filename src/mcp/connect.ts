@@ -41,6 +41,7 @@ export function onDemandServer(
             "ai.ketju/channel-activity": {},
             "ai.ketju/owner-activity": {},
             "ai.ketju/thread-replies": {},
+            "ai.ketju/reader-recovery": {},
           }),
           ...(profiles.some(p => p.wake === "mentions") && config.harness === "claude" && {
             "claude/channel": {},

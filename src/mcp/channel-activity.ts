@@ -10,6 +10,13 @@ import type { ReadGrant } from "./delegated";
 import type { ChatClient } from "../client";
 import { watchChannelMembers, type MembershipChange } from "../chat/channel-membership";
 
+export function readerFailure(room?: {status: string; notice?: string}) {
+  if (room?.status !== "error") return;
+  if (room.notice === "connectionInterrupted") return "transport_unavailable";
+  if (room.notice === "connectionRefused") return "permission_denied";
+  if (room.notice === "dataFailed") return "protocol_error";
+}
+
 export function channelActivity(
   server: McpServer,
   channel: string,
@@ -19,13 +26,19 @@ export function channelActivity(
   name:
     "next_channel_activity" | "next_owner_activity" = "next_channel_activity",
   followsThread?: (row: Message) => boolean,
-  publicClient?: ChatClient,
+  client?: ChatClient,
 ) {
   const pending = new Map<string, string>();
   const membership: MembershipChange[] = [];
   let dropped = 0;
   let pruneAt = 128;
   let wake: (() => void) | undefined;
+  const publicClient = name === "next_channel_activity" ? client : undefined;
+  const terminal = () => readerFailure(client?.getSnapshot().channels[channel]);
+  // Only a terminal reader failure or restored projection needs to wake a parked call.
+  const off = client?.subscribe(() => {
+    if (wake && (terminal() || (pending.size && view()))) wake();
+  });
   const stopRoster = publicClient && watchChannelMembers(publicClient, channel, changes => {
     if (!changes || !view()) { membership.length = 0; return; }
     for (const change of changes) {
@@ -37,6 +50,7 @@ export function channelActivity(
   lifetime.addEventListener(
     "abort",
     () => {
+      off?.();
       stopRoster?.();
       membership.length = 0;
       pending.clear();
@@ -53,14 +67,15 @@ export function channelActivity(
       inputSchema: z.strictObject({}),
     },
     async (_, { signal }) => {
-      const unavailable = () => ({
+      const unavailable = (reason?: string) => ({
+        ...(reason && { structuredContent: { reason } }),
         isError: true,
         content: [
           { type: "text" as const, text: "Channel activity unavailable." },
         ],
       });
       if (wake || lifetime.aborted || signal.aborted) return unavailable();
-      while (!pending.size && !membership.length && !lifetime.aborted && !signal.aborted) {
+      while ((!pending.size && !membership.length || !view()) && !terminal() && !lifetime.aborted && !signal.aborted) {
         await new Promise<void>((resolve) => {
           wake = () => {
             signal.removeEventListener("abort", wake!);
@@ -70,6 +85,8 @@ export function channelActivity(
           signal.addEventListener("abort", wake, { once: true });
         });
       }
+      const reason = terminal();
+      if (reason) return unavailable(reason);
       const rows = view();
       if (!rows || lifetime.aborted || signal.aborted) return unavailable();
       const byId =
@@ -187,6 +204,8 @@ export function prepareOwnerActivity(
           () => true,
           lifetime,
           "next_owner_activity",
+          undefined,
+          client,
         );
         const off = client.onArrival((row) => {
           if (
