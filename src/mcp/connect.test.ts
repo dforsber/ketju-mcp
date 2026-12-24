@@ -125,6 +125,7 @@ it("keeps the original MCP host, one H2 reader and cursor across approval, waits
     expect((await host.listTools()).tools.map((t) => t.name)).toEqual([
       "connect_agent",
       "connection_status",
+      "list_artifacts","read_artifact","publish_artifact","update_artifact","restore_artifact","archive_artifact","set_artifact_pin",
       "list_conversations",
       "read_messages",
       "create_channel_theme",
@@ -307,6 +308,7 @@ it.each([true, false])(
       expect(initial.map((t) => t.name)).toEqual([
         "connect_agent",
         "connection_status",
+        "list_artifacts","read_artifact","publish_artifact","update_artifact","restore_artifact","archive_artifact","set_artifact_pin",
         "list_conversations",
         "read_messages",
         "create_channel_theme",
@@ -402,6 +404,7 @@ it.each([true, false])(
       expect((await host.listTools()).tools.map((t) => t.name)).toEqual([
         "connect_agent",
         "connection_status",
+        "list_artifacts","read_artifact","publish_artifact","update_artifact","restore_artifact","archive_artifact","set_artifact_pin",
         "list_conversations",
         "read_messages",
         "create_channel_theme",
@@ -411,6 +414,7 @@ it.each([true, false])(
         "send_messages",
         "widget_catalog",
         "read_widget",
+        "restore_widget",
         "pin_widget",
         "set_widget_pin",
         "act_on_widget",

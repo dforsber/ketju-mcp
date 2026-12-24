@@ -69,7 +69,8 @@ export const appContract = {
   operations: {
     pin_widget:
       "Create with {channel_id,request_id,definition}. To revise your own definition append {replace_root:message_id} to that call. Preserve stable block/item IDs and their meanings.",
-    set_widget_pin: "Append a room placement change to the original thread with message_id and pinned. A re-pin keeps all existing app state.",
+    set_widget_pin:
+      "Append a room placement change to the original thread with message_id and pinned. A re-pin keeps all existing app state.",
     act_on_widget:
       "Append {channel_id,request_id,message_id,action:{block,item,active,value?}}. A toggle sets or withdraws only the sender's selection. An app text field sets a shared value (1–200 characters); active=false without value clears it.",
     read_widget:
@@ -125,18 +126,70 @@ type Call = (request: {
   name: string;
   arguments: Record<string, unknown>;
 }) => Promise<Record<string, unknown>>;
+type DocumentInput = { title: string; html: string; summary?: string };
 export function channelApps(callTool: Call, channelId: string) {
   async function call(name: string, args: Record<string, unknown>) {
     const result = await callTool({
       name,
-      arguments: { channel_id: channelId, ...args },
+      arguments: { ...args, channel_id: channelId },
     });
     const data = result.structuredContent;
-    if (result.isError || !data || typeof data !== "object" || Array.isArray(data))
+    if (
+      result.isError ||
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data)
+    )
       throw Error("Channel app operation failed: " + name);
     return data as Record<string, unknown>;
   }
   return {
+    artifacts: {
+      list: () => call("list_artifacts", {}),
+      read: (root: string, version?: string) =>
+        call("read_artifact", { message_id: root, version_id: version }),
+      publish: (document: DocumentInput, requestId: string) =>
+        call("publish_artifact", { ...document, request_id: requestId }),
+      update: (
+        root: string,
+        base: string,
+        document: DocumentInput,
+        requestId: string,
+      ) =>
+        call("update_artifact", {
+          ...document,
+          message_id: root,
+          base_version: base,
+          request_id: requestId,
+        }),
+      restore: (
+        root: string,
+        base: string,
+        version: string,
+        requestId: string,
+      ) =>
+        call("restore_artifact", {
+          message_id: root,
+          base_version: base,
+          version_id: version,
+          request_id: requestId,
+        }),
+      setPinned: (root: string, pinned: boolean, requestId: string) =>
+        call("set_artifact_pin", {
+          message_id: root,
+          pinned,
+          request_id: requestId,
+        }),
+      archive: (root: string, requestId: string) =>
+        call("archive_artifact", { message_id: root, request_id: requestId }),
+    },
+    restore: (root: string, base: string, version: string, requestId: string) =>
+      call("restore_widget", {
+        message_id: root,
+        base_version: base,
+        version_id: version,
+        request_id: requestId,
+      }),
     pin: (definition: Widget, requestId: string) =>
       call("pin_widget", { definition, request_id: requestId }),
     update: (root: string, definition: Widget, requestId: string) =>
@@ -146,7 +199,11 @@ export function channelApps(callTool: Call, channelId: string) {
         request_id: requestId,
       }),
     setPinned: (root: string, pinned: boolean, requestId: string) =>
-      call("set_widget_pin", { message_id: root, pinned, request_id: requestId }),
+      call("set_widget_pin", {
+        message_id: root,
+        pinned,
+        request_id: requestId,
+      }),
     dispatch: (root: string, action: WidgetAction, requestId: string) =>
       call("act_on_widget", {
         message_id: root,

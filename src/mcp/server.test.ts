@@ -36,6 +36,7 @@ function transport({ welcome = false, sharedAccount = "", typingEvents = false }
     grant: "read" | "write" = "write",
     valid?: () => boolean,
     repliesOnly = false,
+    assetWriter?: Parameters<typeof agentServer>[8],
   ) {
     const account = sharedAccount || crypto.randomUUID();
     let active = true;
@@ -70,6 +71,7 @@ function transport({ welcome = false, sharedAccount = "", typingEvents = false }
       new Map([[channel_id, grant]]),
       valid,
       repliesOnly ? {canPost: () => true, repliesOnly: () => true} : "standard",
+      undefined, undefined, undefined, assetWriter,
     );
     const client = new Client({ name: harness, version: "1" });
     clients.push(client);
@@ -229,12 +231,14 @@ it("exchanges typed requests and threaded results across independent MCP clients
     a = await bus.agent("planner", "first"),
     b = await bus.agent("reviewer", "second");
   expect((await a.client.listTools()).tools.map((t) => t.name)).toEqual([
+    "list_artifacts","read_artifact","publish_artifact","update_artifact","restore_artifact","archive_artifact","set_artifact_pin",
     "list_conversations",
     "read_messages",
     "create_channel_theme",
     "send_messages",
     "widget_catalog",
     "read_widget",
+    "restore_widget",
     "pin_widget",
     "set_widget_pin",
     "act_on_widget",
@@ -735,4 +739,50 @@ it("signals typing only in the granted writable target, without a message or age
   const old=transport(), unsupported=await old.agent("old","codex");
   expect((await unsupported.client.listTools()).tools.map(t => t.name)).not.toContain("set_typing");
   expect(old.sendEvents).not.toHaveBeenCalled();
+});
+it("publishes exact HTML through topic storage and restores a version without a third upload", async () => {
+  const {default: helsinki} = await import("../account/helsinki.json");
+  const bus = transport();
+  let asset: Record<string, unknown> = {};
+  const uploads: string[] = [];
+  const control = vi.fn(async (op: Record<string, unknown>) => {
+    if (op.op === "complete") return { asset: { ...asset, state: "ready" } };
+    const id = crypto.randomUUID();
+    asset = { ...op, id, catalog_id: scope.workspaceId, state: "pending" };
+    return { asset, upload: {
+      method: "PUT", url: helsinki.assets+"/bucket/_asset_uploads/"+id+"/original?signature=fixture",
+      expires_at: Math.floor(Date.now()/1000)+60,
+      headers: {"if-none-match":"*", "content-type":"text/html",
+        "x-amz-checksum-sha256":Buffer.from(String(op.sha256),"hex").toString("base64")},
+    }};
+  });
+  const access = {assetControl:async()=>({active:()=>true,control})} as unknown as import("./bound-access").BoundAccess;
+  const agent = await bus.agent("planner","first","write",undefined,false,()=>access);
+  const peer = await bus.agent("peer","second","write",undefined,false,()=>access);
+  vi.stubGlobal("fetch", async (_:URL, init:RequestInit) => {
+    uploads.push(new TextDecoder().decode(init.body as Uint8Array));
+    return new Response(null,{status:200});
+  });
+  try {
+    const html = '<!doctype html><script>window.test="ü **raw**"</script>';
+    const input = {channel_id, title:"Report", html, request_id:"doc1"};
+    const write = async (name:string, args:Record<string,unknown>) => {
+      const result = await agent.call(name,args);
+      expect(result.structuredContent,JSON.stringify(result.content)).toMatchObject({receipts:[{status:"accepted"}]});
+      return (result.structuredContent!.receipts as {message_id:string}[])[0].message_id;
+    };
+    const message_id = await write("publish_artifact",input);
+    const update = {...input,message_id,html:html+"!",request_id:"doc2",base_version:message_id};
+    expect((await peer.call("update_artifact",update)).isError).toBe(true);
+    const base_version = await write("update_artifact",update);
+    expect((await agent.call("update_artifact",{...update,request_id:"stale"})).isError).toBe(true);
+    const restored = await write("restore_artifact",{channel_id,message_id,base_version,version_id:message_id,request_id:"doc3"});
+    const read = {channel_id,message_id};
+    expect((await agent.call("read_artifact",read)).structuredContent).toMatchObject({version:3,version_id:restored,html});
+    expect((await peer.call("read_artifact",read)).structuredContent).toMatchObject({version:3,source_status:"unavailable"});
+    expect(uploads).toEqual([html,html+"!"]);
+    expect(control).toHaveBeenCalledTimes(4);
+    expect(bus.sendEvents.mock.calls.map(([,events])=>events[0].thread_root_id)).toEqual([null,message_id,message_id]);
+    expect(bus.sendEvents.mock.calls.every(([,events])=>events[0].body_format==="plain"&&!events[0].body?.includes("<script>"))).toBe(true);
+  } finally {vi.unstubAllGlobals()}
 });

@@ -1,5 +1,6 @@
 // Signed storage credentials stay inside this adapter. Each control call and
 // the single object PUT are bound to the original owner conversation.
+import { maxBytes } from "../artifacts/protocol";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Attachment } from "../chat/schema";
@@ -58,10 +59,24 @@ export async function uploadImage(
   const bytes = Buffer.from(input.data, "base64");
   if (bytes.length > MAX || bytes.toString("base64") !== input.data)
     throw Error("Invalid image");
-  const mime = media(bytes);
+  return upload(bytes, input.filename, media(bytes), catalog, control, active, signal, put);
+}
+
+export async function uploadArtifact(
+  bytes: Buffer, catalog: string, control: Control, active: () => boolean,
+  signal: AbortSignal, put: typeof fetch = fetch,
+) {
+  if (!bytes.length || bytes.length > maxBytes) throw Error("Invalid HTML size");
+  return upload(bytes, "report.html", "text/html", catalog, control, active, signal, put);
+}
+
+async function upload(
+  bytes: Buffer, filename: string, mime: string, catalog: string, control: Control,
+  active: () => boolean, signal: AbortSignal, put: typeof fetch,
+): Promise<Attachment> {
   const digest = createHash("sha256").update(bytes).digest();
   const spec = {
-    filename: input.filename,
+    filename,
     bytes: bytes.length,
     media_type: mime,
     sha256: digest.toString("hex"),
@@ -118,7 +133,7 @@ export async function uploadImage(
   check();
   const response = await put(url, {
     method: "PUT",
-    body: bytes,
+    body: new Uint8Array(bytes),
     headers,
     credentials: "omit",
     redirect: "error",

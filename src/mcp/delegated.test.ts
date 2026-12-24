@@ -103,6 +103,7 @@ it("delivers a V3 event for the delegated actor and closes the stream on revocat
     });
     await deliver(17, "After reset");
     expect((await host.listTools()).tools.map((t) => t.name)).toEqual([
+      "list_artifacts","read_artifact",
       "list_conversations",
       "read_messages",
       "create_channel_theme",

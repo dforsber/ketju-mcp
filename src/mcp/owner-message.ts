@@ -35,6 +35,7 @@ type Slot = {
   send?: (
     message: z.infer<typeof input> & { widgetChannel?: string; widgetParent?: string },
     signal: AbortSignal,
+    artifact?: import("../chat/schema").Attachment,
   ) => ReturnType<Outbox["enqueue"]>;
 };
 const slots = new WeakMap<McpServer, Slot>();
@@ -203,7 +204,7 @@ export function attachOwnerMessage(
     });
   }, 1); // Private sends are independent single-message calls.
   let stamp = 0n;
-  slot.send = (message, signal) => {
+  slot.send = (message, signal, artifact) => {
     if (!valid()) throw Error();
     if (message.widgetChannel && conversations.owner()?.channel !== message.widgetChannel)
       throw Error("Owner conversation changed");
@@ -246,10 +247,11 @@ export function attachOwnerMessage(
           event_type: "message.created",
           logical_clock: 1n,
           occurred_at: stamp,
-          ...richBody(message, "plain"),
+          ...(artifact ? {body:message.body,body_format:"plain"} : richBody(message, "plain")),
           ...(message.widgetChannel && {channel_id: message.widgetChannel}),
           ...(thread && channel && {channel_id: channel, thread_root_id: thread, reply_to_id: thread}),
           attachments: (() => {
+            if (artifact) return [artifact];
             if (!message.image_id) return [];
             const channel = conversations.owner()?.channel;
             if (!channel) throw Error("Owner unavailable");

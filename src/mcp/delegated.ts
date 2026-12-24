@@ -273,6 +273,9 @@ export function openDelegatedReader(
       );
       return privateInbox;
     },
+    channel => conversations?.owner()?.channel === channel
+      ? (producer.ownerSend ? ownerWriter : undefined)
+      : channel === grant.channel ? primaryWriter : undefined,
   );
   if (conversations)
     prepareOwnerActivity(server, grant, conversations, client, valid, lifetime.signal, !!(producer.ownerSend && ownerWriter), !!authority.ownerHistory);

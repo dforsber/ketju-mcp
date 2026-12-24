@@ -3,3 +3,5 @@ dist/
 *.tgz
 
 !vendor/boilstream-consumer-0.2.6-c1f30c9.tgz
+
+!vendor/boilstream-consumer-0.2.6-edbad1d.tgz

@@ -21,7 +21,7 @@ function writeCode(error: BoundWriteFailure) {
     default: return "http_error";
   }
 }
-type Receipt = {
+export type Receipt = {
   request_id: string;
   message_id: string;
   status: "accepted" | "unconfirmed" | "not_sent";
