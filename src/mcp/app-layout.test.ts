@@ -1,3 +1,6 @@
+import {attachOwnerMessage} from "./owner-message";
+import type {BoundAccess} from "./bound-access";
+import type {ReadGrant} from "./delegated";
 // @vitest-environment node
 import { it, expect } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -165,13 +168,15 @@ it("reads separate windows over MCP, filters against current grants and never re
     connection: { person: { id: actor }, typed: { scope: () => scope } },
     close() {},
   };
+  const bound={channel:channelId};
   const bindings = {
     roles: new Map([
       [channelId, "owner"],
       [general, "read_only"],
     ]),
-    owner: () => ({ channel: channelId }),
+    owner: () => bound,
     status: () => "ready",
+    waitForDiscovery: async () => {},
   } as unknown as Conversations;
   const server = agentServer(
     chat as unknown as ChatClient,
@@ -182,6 +187,11 @@ it("reads separate windows over MCP, filters against current grants and never re
     undefined,
     bindings,
   );
+  const writes:Uint8Array[]=[];
+  const life=new AbortController();
+  attachOwnerMessage(server,{catalog:workspaceId,handle:"Buddy",persona:actor,owner} as ReadGrant,life.signal,()=>active,bindings,{
+    send:async({bytes})=>{writes.push(bytes);return true;}
+  } as BoundAccess,()=>rows);
   const client = new Client({ name: "test", version: "1" });
   const [local, remote] = InMemoryTransport.createLinkedPair();
   try {
@@ -206,11 +216,28 @@ it("reads separate windows over MCP, filters against current grants and never re
     expect(
       data.windows.find((w) => w.width === 1300)?.panes.map((p) => p.role),
     ).toEqual(["owner", "primary", "read_only"]);
+    const propose=(changes={})=>client.callTool({name:"suggest_app_view",arguments:{
+      channel_id:channelId,request_id:"layout-1",body:"Compare logs",window_id:desktop.window_id,
+      captured_ms:now,target_id:primary,mode:"logs",theme:"light",sender:false,avatar:false,
+      placement:"columns",target_percent:45,...changes
+    }});
+    for (const changes of [{channel_id:primary},{target_id:unrelated},{captured_ms:now-50},{target_percent:1},{stopped:true}])
+      expect((await propose(changes)).isError).toBe(true);
+    expect(writes).toHaveLength(0);
+    expect((await propose()).structuredContent).toMatchObject({receipt:{status:"accepted"},applied:false});
+    await propose();
+    expect(writes).toHaveLength(1);
+    const [post]=decodeChatEvents(writes[0],scope);
+    expect(post.channel_id).toBe(channelId);
+    expect(JSON.parse(post.attributes.get("agent.view_v1")!.json!)).toMatchObject({mode:"logs",target_id:primary});
     channels[primary].joined = false;
+    expect((await propose({request_id:"new"})).isError).toBe(true);
+    expect(writes).toHaveLength(1);
     expect(JSON.stringify(await call(channelId))).not.toContain(primary);
     active = false;
     expect((await call(channelId)).isError).toBe(true);
   } finally {
+    life.abort();
     await client.close();
     await server.close();
   }

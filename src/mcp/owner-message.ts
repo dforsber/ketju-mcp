@@ -1,3 +1,4 @@
+import {suggestionKey, type ViewSuggestion} from "../layout/protocol";
 import { typingTool } from "./typing-tool";
 import { imageInput, uploadImage } from "./image-upload";
 import { richFields, richBody, existingImage } from "./rich-message";
@@ -33,7 +34,7 @@ type Slot = {
     signal: AbortSignal,
   ) => Promise<string>;
   send?: (
-    message: z.infer<typeof input> & { widgetChannel?: string; widgetParent?: string },
+    message: z.infer<typeof input> & { view?: ViewSuggestion; widgetChannel?: string; widgetParent?: string },
     signal: AbortSignal,
     artifact?: import("../chat/schema").Attachment,
   ) => ReturnType<Outbox["enqueue"]>;
@@ -226,6 +227,9 @@ export function attachOwnerMessage(
           new Map<string, AttributeValue>(),
           message.effect ?? message.spell,
         );
+        if (message.view) attributes.set(suggestionKey, {
+          kind:5,json:JSON.stringify(message.view),text:null,number:null,integer:null,boolean:null
+        });
         for (const [key, text] of Object.entries({
           name: grant.handle,
           request_id,

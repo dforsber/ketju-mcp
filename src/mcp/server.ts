@@ -1,3 +1,4 @@
+import { viewSuggestion } from "../layout/protocol";
 import { appLayout } from "./app-layout";
 import { artifactHandler, registerArtifacts } from "./artifacts";
 import { uploadArtifact } from "./image-upload";
@@ -264,7 +265,13 @@ class Inbox {
 // Some MCP hosts cache the first tools/list for the whole connection.
 // Publish the read schemas once. An idle tool has no credential, client or
 // login callback. Only an explicit connect_agent can install the handlers.
+const proposal = viewSuggestion.extend({
+  channel_id: id,
+  request_id: label,
+  body: z.string().trim().min(1).max(240),
+});
 type ReaderHandlers = {
+  suggest: (input:z.infer<typeof proposal>, signal:AbortSignal) => ReturnType<typeof guarded>;
   layout: (id: string) => ReturnType<typeof guarded>;
   artifacts?:ReturnType<typeof artifactHandler>;
   widgetStates?: (channel:string)=>ReturnType<typeof widgetBoards>;
@@ -314,6 +321,15 @@ export function prepareReaderTools(server: McpServer, writable = true) {
       annotations: {readOnlyHint: true},
     },
     ({channel_id}) => slot.current?.layout(channel_id) ?? idle(),
+  );
+  if (writable) server.registerTool(
+    "suggest_app_view",
+    {
+      description: "Suggest a local view to the private owner. Use read_app_layout first. Supply owner DM channel_id, fresh request_id, short explanation in body, observed window_id and captured_ms. Target that DM or a currently granted public channel. Use keep to style an observed pane or columns/rows to split the DM with a public target (30–70 percent). Only the user can apply. Never retry an uncertain receipt.",
+      inputSchema: proposal,
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    (input, {signal}) => slot.current?.suggest(input, signal) ?? idle(),
   );
   server.registerTool(
     "read_messages",
@@ -463,8 +479,7 @@ export function agentServer(
     client.close();
     previousClose?.();
   };
-  readers.current = {
-    layout: key => guarded(async () => {
+  function readLayout(key:string) {
       if (mode === "standard" || !(conversations?.owner()?.channel === key || grants.has(key)))
         throw new Refused("Use the delegated private owner conversation.");
       const dm = current(key);
@@ -472,7 +487,7 @@ export function agentServer(
         throw new Refused("Owner conversation unavailable.");
       const rows = inboxes.get(key)?.owner?.merge(dm.messages) ?? dm.messages;
       const workspace = transport.scope(dm.channel).workspaceId;
-      return appLayout(dm.channel, workspace, actor, rows, id => {
+      const roleFor = (id:string): "primary" | "owner" | "read_only" | undefined => {
         if (id === key) return "owner";
         const channel = client.getSnapshot().channels[id];
         if (!readable(id) || !ready(channel) || !channel.joined || channel.notice === "connectionRefused" ||
@@ -480,7 +495,26 @@ export function agentServer(
             transport.scope(channel.channel).workspaceId !== workspace) return;
         if (grants.has(id)) return "primary";
         if (conversations?.roles.get(id) === "read_only") return "read_only";
-      });
+      };
+      return {snapshot:appLayout(dm.channel, workspace, actor, rows, roleFor), roleFor};
+  }
+  readers.current = {
+    layout: key => guarded(async () => readLayout(key).snapshot),
+    suggest: ({channel_id,request_id,body,...view}, signal) => guarded(async () => {
+      if (!conversations || conversations.owner()?.channel !== channel_id)
+        throw new Refused("Use the delegated owner DM.");
+      const {snapshot,roleFor} = readLayout(channel_id);
+      const window = snapshot.windows.find(w=>w.window_id===view.window_id && w.captured_ms===view.captured_ms);
+      if (!window || !window.panes.some(p=>p.role==="owner"))
+        throw new Refused("Open the DM and send a fresh layout snapshot.");
+      if (!roleFor(view.target_id) || (view.placement==="keep"
+        ? !window.panes.some(p=>p.channel_id===view.target_id)
+        : view.target_id===channel_id))
+        throw new Refused("Choose a visible pane or split with an authorized public channel.");
+      const send = prepareOwnerMessage(server).send;
+      if (!send) throw new Refused("Private owner posting unavailable.");
+      const [receipt] = await send({request_id,body,widgetChannel:channel_id,view},signal);
+      return {receipt,applied:false};
     }),
     list: async () =>
       result({

@@ -18,6 +18,15 @@ export const layoutSchema = z.strictObject({
     .array(
       z.strictObject({
         channel_id: z.uuid(),
+        presentation: z
+          .strictObject({
+            mode: z.enum(["logs", "chat"]),
+            theme: z.enum(["auto", "light", "dark"]),
+            sender: z.boolean(),
+            avatar: z.boolean(),
+            stopped: z.boolean(),
+          })
+          .optional(),
         x: pixels,
         y: pixels,
         ...bounds,
@@ -38,3 +47,17 @@ export const layoutSchema = z.strictObject({
     .max(maxPanes),
 });
 export type WindowLayout = z.infer<typeof layoutSchema>;
+
+export const suggestionKey = "agent.view_v1";
+export const viewSuggestion = z.strictObject({
+  window_id: z.uuid(),
+  captured_ms: z.number().int().positive(),
+  target_id: z.uuid(),
+  mode: z.enum(["chat", "logs"]),
+  theme: z.enum(["auto", "light", "dark"]),
+  sender: z.boolean(),
+  avatar: z.boolean(),
+  placement: z.enum(["keep", "columns", "rows"]),
+  target_percent: z.number().int().min(30).max(70),
+});
+export type ViewSuggestion = z.infer<typeof viewSuggestion>;
