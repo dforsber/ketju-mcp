@@ -1,3 +1,4 @@
+import { appLayout } from "./app-layout";
 import { artifactHandler, registerArtifacts } from "./artifacts";
 import { uploadArtifact } from "./image-upload";
 import type { Attachment } from "../chat/schema";
@@ -264,6 +265,7 @@ class Inbox {
 // Publish the read schemas once. An idle tool has no credential, client or
 // login callback. Only an explicit connect_agent can install the handlers.
 type ReaderHandlers = {
+  layout: (id: string) => ReturnType<typeof guarded>;
   artifacts?:ReturnType<typeof artifactHandler>;
   widgetStates?: (channel:string)=>ReturnType<typeof widgetBoards>;
   writeWidget?: (channel:string, requestId:string, body:string, parent:string | undefined, signal:AbortSignal)=>ReturnType<typeof guarded>;
@@ -303,6 +305,15 @@ export function prepareReaderTools(server: McpServer, writable = true) {
       annotations: { readOnlyHint: true },
     },
     () => slot.current?.list() ?? idle(),
+  );
+  server.registerTool(
+    "read_app_layout",
+    {
+      description: "Use the private owner DM ID to inspect recent per-window sizing snapshots before creating responsive widgets or artifacts. Not a presence or posting grant. Never share layout information publicly.",
+      inputSchema: z.strictObject({channel_id: id}),
+      annotations: {readOnlyHint: true},
+    },
+    ({channel_id}) => slot.current?.layout(channel_id) ?? idle(),
   );
   server.registerTool(
     "read_messages",
@@ -453,6 +464,24 @@ export function agentServer(
     previousClose?.();
   };
   readers.current = {
+    layout: key => guarded(async () => {
+      if (mode === "standard" || !(conversations?.owner()?.channel === key || grants.has(key)))
+        throw new Refused("Use the delegated private owner conversation.");
+      const dm = current(key);
+      if (!dm.joined || dm.notice === "connectionRefused")
+        throw new Refused("Owner conversation unavailable.");
+      const rows = inboxes.get(key)?.owner?.merge(dm.messages) ?? dm.messages;
+      const workspace = transport.scope(dm.channel).workspaceId;
+      return appLayout(dm.channel, workspace, actor, rows, id => {
+        if (id === key) return "owner";
+        const channel = client.getSnapshot().channels[id];
+        if (!readable(id) || !ready(channel) || !channel.joined || channel.notice === "connectionRefused" ||
+            channel.channel.kind !== "channel" || channel.channel.visibility === "private" ||
+            transport.scope(channel.channel).workspaceId !== workspace) return;
+        if (grants.has(id)) return "primary";
+        if (conversations?.roles.get(id) === "read_only") return "read_only";
+      });
+    }),
     list: async () =>
       result({
         agent: { ...identity, actor_id: actor },

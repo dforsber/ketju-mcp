@@ -233,6 +233,7 @@ it("exchanges typed requests and threaded results across independent MCP clients
   expect((await a.client.listTools()).tools.map((t) => t.name)).toEqual([
     "list_artifacts","read_artifact","publish_artifact","update_artifact","restore_artifact","archive_artifact","set_artifact_pin",
     "list_conversations",
+    "read_app_layout",
     "read_messages",
     "create_channel_theme",
     "send_messages",
