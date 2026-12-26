@@ -1,3 +1,4 @@
+import { broadcast, mediaBody, mediaPrefix, mediaSchema, samePlaylist } from "../chat/shared-media";
 import { viewSuggestion } from "../layout/protocol";
 import { appLayout } from "./app-layout";
 import { artifactHandler, registerArtifacts } from "./artifacts";
@@ -48,6 +49,7 @@ const read = z.strictObject({
   wait_ms: z.number().int().min(0).max(20000).default(0),
 });
 const message = z.strictObject({
+  media_session: mediaSchema.optional().describe("Opt-in playback. Use body as title. Revision 1 opens a paused or playing playlist. Reply directly to your root with the complete unchanged playlist, next revision, zero-based index and position in seconds to play, pause, skip or end."),
   request_id: label,
   ...effectFields,
   ...richFields,
@@ -661,6 +663,22 @@ export function agentServer(
       if (input.reply_to && (!parent || parent.deleted))
         throw new Refused("Reply target unavailable in this conversation.");
 
+      let media: string | undefined;
+      if (input.media_session || input.body.startsWith(mediaPrefix)) {
+        if (artifact || input.image_id || messages.length !== 1)
+          throw new Refused("Send a media session as a single message.");
+        try {
+          const program = input.media_session ?? mediaSchema.parse(JSON.parse(input.body.slice(mediaPrefix.length)));
+          const previous = parent && broadcast(view.messages, parent.message_id);
+          if (parent ? !previous || previous.root.sender_id !== actor ||
+            previous.program.state === "ended" || previous.program.revision + 1 !== program.revision ||
+            !samePlaylist(previous.program, program)
+            : program.revision !== 1 || program.state === "ended") throw Error();
+          media = mediaBody(program);
+        } catch {
+          throw new Refused("Invalid playlist or stale playback command. Check your original message and its thread.");
+        }
+      }
       const attributes = attachSpell(
         new Map<string, AttributeValue>(),
         input.effect ?? input.spell,
@@ -692,10 +710,10 @@ export function agentServer(
         event_type: "message.created",
         logical_clock: 1n,
         occurred_at: stamp,
-        ...(artifact ? {body:input.body,body_format:"plain"} : richBody(input,"markdown-v1")),
+        ...(media ? {body:media,body_format:"plain"} : artifact ? {body:input.body,body_format:"plain"} : richBody(input,"markdown-v1")),
         attachments:artifact ? [artifact] : existingImage(view.messages,input.image_id),
         mentions: [...new Set([...explicit, ...mentionsFor(
-          input.body,
+          media ? "" : input.body,
           client.getSnapshot().workspace?.people ?? [],
           view.channel.kind === "direct",
         )])].slice(0, limits.mentions),
@@ -805,7 +823,7 @@ export function prepareBatchTools(server: McpServer) {
     "send_messages",
     {
       description:
-        "Send 1–16 messages or replies to existing posts in one conversation. For one message use a one-item messages array. Give each message a unique request_id. Receipts match input order. Check unconfirmed messages before any new send.",
+        "Send 1–16 messages or replies to existing posts in one conversation. For one message use a one-item messages array. Give each message a unique request_id. For shared listening or viewing send a single media_session with direct public HTTPS audio/video, YouTube or Vimeo links. No tokens or tracking parameters. Receipts match input order. Check unconfirmed messages before any new send.",
       inputSchema: send,
       annotations: { readOnlyHint: false, destructiveHint: false },
     },

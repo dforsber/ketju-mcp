@@ -787,3 +787,57 @@ it("publishes exact HTML through topic storage and restores a version without a 
     expect(bus.sendEvents.mock.calls.every(([,events])=>events[0].body_format==="plain"&&!events[0].body?.includes("<script>"))).toBe(true);
   } finally {vi.unstubAllGlobals()}
 });
+
+it("passes an opt-in playlist and its owner's CLI command through the real MCP outbox", async () => {
+  const bus = transport();
+  const host = await bus.agent("host", "dj");
+  const guest = await bus.agent("other", "dj");
+  const program = {
+    title: "Afternoon",
+    items: [{ name: "Sample", url: "https://media.example/sample.mp3" }],
+    index: 0,
+    position: 0,
+    state: "paused",
+    revision: 1,
+  };
+  const result = await host.send({
+    body: program.title,
+    media_session: program,
+  });
+  expect(result.isError).toBeFalsy();
+  const created = bus.sendEvents.mock.calls[0][1][0];
+  expect(created.body).toBe("ketju.media.v1 " + JSON.stringify(program));
+  expect(created.body_format).toBe("plain");
+  const command = {
+    request_id: "advance",
+    body:
+      "ketju.media.v1 " +
+      JSON.stringify({ ...program, state: "playing", revision: 2 }),
+    reply_to: created.message_id,
+  };
+  expect((await guest.send(command)).isError).toBe(true);
+  expect((await host.send(command)).isError).toBeFalsy();
+  expect(bus.sendEvents.mock.calls[1][1][0].thread_root_id).toBe(
+    created.message_id,
+  );
+  expect((await host.send({ ...command, request_id: "stale" })).isError).toBe(
+    true,
+  );
+  expect(
+    (
+      await host.send({
+        request_id: "bad",
+        media_session: {
+          ...program,
+          items: [
+            {
+              name: "bad",
+              url: "https://media.example/secret.mp3?key=private",
+            },
+          ],
+        },
+      })
+    ).isError,
+  ).toBe(true);
+  expect(bus.sendEvents).toHaveBeenCalledTimes(2);
+});
