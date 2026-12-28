@@ -3,7 +3,12 @@ import { TemporaryCredentialError } from "boilstream-consumer";
 import { expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ReceiptDatabase, type SendReceipts } from "./receipt-store";
 import { typedServerFixture } from "../../scripts/fixtures/typed-server";
+import { ChatClient } from "../client";
 import { starterId } from "../account/home";
 import { id } from "../directory/test-fixtures";
 import { eventDraft } from "../chat/schema";
@@ -185,6 +190,7 @@ async function open(
   },
   projection: unknown = "provision",
   ownerHistory?: OwnerHistory,
+  receipts?: SendReceipts,
 ) {
   const delivered = vi.fn();
   const source = typedServerFixture([], true, ids, {
@@ -249,6 +255,8 @@ async function open(
         }
       : () => socket,
     life.signal,
+    undefined,
+    receipts,
   );
   const host = new Client({ name: "retained", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -359,6 +367,39 @@ it("publishes a new owner pin and reply with no recipient client and no ready DM
     expect((await call("pin_widget", {...pin, channel_id: general})).isError).toBe(true);
     expect(submitted).toHaveLength(2);
   } finally { await close(); }
+});
+
+it("loads Buddy's private message from retained history when the recipient returns", async () => {
+  const storage = typedServerFixture([], true, ids, {
+    workspaceId: grant.catalog,
+    directPeers: new Map([[dm, grant.persona]]),
+    persistentHistory: true,
+  });
+  const agent = await open(async () => reply(), {
+    connection: fixtureConnection(storage.fetch),
+    producer: { owner: () => endpoint, bind: async () => write() },
+  });
+  let recipient: ChatClient | undefined;
+  try {
+    expect(storage.liveReaders(dm)).toBe(0);
+    const result = await agent.send("recipient-away");
+    expect(result.structuredContent).toMatchObject({receipt: {status: "accepted"}});
+    expect(storage.calls.filter(c => c.path === "/h2/ingest")).toHaveLength(1);
+    expect(storage.calls.some(c => c.method === "GET")).toBe(false);
+
+    recipient = new ChatClient(storage.connection);
+    recipient.select(dm);
+    const message = (result.structuredContent as {receipt: {message_id: string}}).receipt.message_id;
+    await expect.poll(() => recipient!.getSnapshot().channels[dm].messages).toMatchObject([
+      {message_id: message, sender_id: grant.persona, body: "Private reply"},
+    ]);
+    expect(storage.liveReaders(dm)).toBe(1);
+    expect(storage.calls.filter(c => c.path === "/h2/ingest")).toHaveLength(1);
+  } finally {
+    recipient?.close();
+    await agent.close();
+    storage.close();
+  }
 });
 
 it("keeps a timed-out read binding retryable and shares its recovered socket", async () => {
@@ -692,12 +733,16 @@ it("binds once at discovery and uses one POST per private send even with a stall
 });
 
 it("allows ten concurrent owner sends while all three live subscriptions remain readable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ketju-concurrent-receipts-"));
+  const database = new ReceiptDatabase(dir);
   const { source, delivered, send, close, read, auth, list } = await open(
     async () => {
       throw Error("unexpected management request");
     },
     undefined,
     rows().reverse(),
+    undefined,
+    database.scope(grant),
   );
   let release!: () => void;
   const held = new Promise<void>((r) => {
@@ -738,6 +783,8 @@ it("allows ten concurrent owner sends while all three live subscriptions remain 
   } finally {
     release();
     await close();
+    await database.close();
+    await rm(dir, {recursive: true, force: true});
   }
 });
 
@@ -1160,5 +1207,197 @@ it("restores only private missed rows, preserves the live tail and never checkpo
   } finally {
     await second.close();
     secondRun.mockRestore();
+  }
+});
+
+it("retains an uncertain private send across a fresh delegated MCP session and never posts it again", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ketju-owner-receipt-"));
+  const db = new ReceiptDatabase(dir),
+    store = db.scope(grant);
+  const posted: string[] = [];
+  const socket = {
+    origin: endpoint,
+    setupNonce: async () => "nonce",
+    fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(url).toBe(endpoint + "/h2/ingest");
+      posted.push(new Headers(init?.headers).get("x-boilstream-request-id")!);
+      throw Error("acknowledgement lost");
+    },
+  };
+  const attach = () =>
+    open(
+      async () => reply(),
+      {
+        producer: { owner: () => endpoint, bind: async () => write() },
+        connection: () => socket,
+      },
+      "provision",
+      undefined,
+      store,
+    );
+  try {
+    let first: { receipt: unknown };
+    const one = await attach();
+    try {
+      first = (await one.send("dm-once")).structuredContent as {
+        receipt: unknown;
+      };
+      expect(first).toMatchObject({
+        receipt: {
+          status: "unconfirmed",
+          event_id: posted[0],
+          batch_request_id: posted[0],
+        },
+      });
+    } finally {
+      await one.close();
+    }
+    const two = await attach();
+    try {
+      expect((await two.send("dm-once")).structuredContent).toEqual(first);
+      await vi.waitFor(async () =>
+        expect(
+          (
+            await two.call("get_send_receipts", {
+              channel_id: dm,
+              request_id: "dm-once",
+            })
+          ).structuredContent,
+        ).toEqual({ receipts: [first!.receipt] }),
+      );
+      expect(
+        (
+          await two.call("get_send_receipts", {
+            channel_id: grant.channel,
+            request_id: "dm-once",
+          })
+        ).structuredContent,
+      ).toEqual({ receipts: [] });
+      expect(posted).toHaveLength(1);
+    } finally {
+      await two.close();
+    }
+  } finally {
+    await db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("reconciles one lost DM acknowledgement from the new owner's approved history after restart", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ketju-owner-move-"));
+  const target = { ...grant, issuer: helsinki.account };
+  let database = new ReceiptDatabase(dir);
+  const owners = helsinki.owners.map((url) => new URL(url).hostname + ":9495");
+  let owner = owners[0];
+  const history: OwnerHistory = {
+    last: () => undefined,
+    remember: async () => {},
+    authorize: async (key, before) => ({
+      ...identity,
+      session: key,
+      channel: dm,
+      revision: 1,
+      page: { before, creation_ids: true },
+      expires: Date.now() + 3000,
+      endpoint: owner,
+      token: "fixture.dm.proof",
+      ca: "local",
+    }),
+  };
+  let creation:
+    { event_id: string; message_id: string; actor_id: string } | undefined;
+  const pages = vi
+    .spyOn(original, "nativeRead")
+    .mockImplementation(async (raw) => {
+      const req = JSON.parse(raw);
+      expect(req.channel).toBe(dm);
+      expect(req.endpoint).toBe(owner);
+      return {
+        messages:
+          creation && owner === owners[1]
+            ? [
+                {
+                  id: creation.message_id,
+                  creation_event_id: creation.event_id,
+                  sender_id: creation.actor_id,
+                  body: "edited since intake",
+                  micros: 1796630000000000,
+                  thread_id: "",
+                },
+              ]
+            : [],
+        next: null,
+      };
+    });
+  const attach = () =>
+    open(
+      async () => reply(),
+      undefined,
+      rows(),
+      history,
+      database.scope(target),
+    );
+  try {
+    const first = await attach();
+    try {
+      first.delivered.mockImplementationOnce(async (events) => {
+        creation = events[0];
+        throw Error("lost acknowledgement after intake");
+      });
+      const sent = await first.send("owner-move");
+      expect(sent.structuredContent).toMatchObject({
+        receipt: { status: "unconfirmed", event_id: creation!.event_id },
+      });
+      expect(
+        first.source.calls.filter((c) => c.method === "POST"),
+      ).toHaveLength(1);
+    } finally {
+      await first.close();
+    }
+    await database.close();
+    database = new ReceiptDatabase(dir);
+    owner = owners[1];
+    const second = await attach();
+    try {
+      const lookup = () =>
+        second.call("get_send_receipts", {
+          channel_id: dm,
+          request_id: "owner-move",
+        });
+      await vi.waitFor(async () =>
+        expect((await lookup()).structuredContent).toMatchObject({
+          receipts: [
+            {
+              status: "accepted",
+              confirmed_by: "approved_history",
+              message_id: creation!.message_id,
+              event_id: creation!.event_id,
+            },
+          ],
+        }),
+      );
+      expect(
+        (
+          await second.call("get_send_receipts", {
+            channel_id: grant.channel,
+            request_id: "owner-move",
+          })
+        ).structuredContent,
+      ).toEqual({ receipts: [] });
+      expect(
+        second.source.calls.filter((c) => c.method === "POST"),
+      ).toHaveLength(0);
+      expect(
+        pages.mock.calls.some(
+          ([raw]) => JSON.parse(raw).endpoint === owners[1],
+        ),
+      ).toBe(true);
+    } finally {
+      await second.close();
+    }
+  } finally {
+    pages.mockRestore();
+    await database.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

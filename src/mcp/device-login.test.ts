@@ -534,6 +534,26 @@ it("starts ten scoped agents from one saved computer without re-pairing or repla
   expect(agents.map((a) => a.grant)).toEqual(targets);
   expect(used.size).toBe(10);
   const first = configs[0];
+  // One-scan enrollment has no parent conversation. It can only prove
+  // possession when requesting the specifically assigned child grant.
+  const paired = {
+    scope: "machine.pair", issuer, owner: parent.owner, tenant: parent.tenant,
+    catalog: parent.catalog, grant: parent.grant, expires: parent.expires,
+  };
+  const root = { grant: paired, refresh: secret, key: JSON.parse(saved).key };
+  vault.getPassword.mockResolvedValueOnce(JSON.stringify(root));
+  expect((await login(first)).grant).toEqual(targets[0]);
+  for (const diff of [{ owner: id(93) }, { tenant: 11 }, { catalog: id(94) }, { expires: 1 }]) {
+    vault.getPassword.mockResolvedValueOnce(JSON.stringify({ ...root, grant: { ...paired, ...diff } }));
+    await expect(login(first)).rejects.toThrow();
+  }
+  vault.getPassword.mockResolvedValueOnce(JSON.stringify(root));
+  await expect(login({ ...first, computer: undefined })).rejects.toThrow();
+  vault.getPassword.mockResolvedValueOnce(JSON.stringify(root));
+  await expect(login({
+    ...first, computer: { ...first.computer!, grant: paired.grant },
+  })).rejects.toThrow();
+  expect(used.has(paired.grant)).toBe(false);
   await expect(
     login({ ...first, computer: configs[1].computer }),
   ).rejects.toThrow();
@@ -604,6 +624,7 @@ it("reuses only the machine proof across retained sessions and fails closed afte
           device_h2_live: "bound-v1",
           device_consent: "days-v1",
           device_history: "page-v1",
+          ...(n === 2 && { device_history_creation_ids: true }),
           device_posting: "session-v1",
         });
       if (path === "/auth/oauth/token") {
@@ -633,6 +654,7 @@ it("reuses only the machine proof across retained sessions and fails closed afte
       if (body.op === "close") return new Response(null, { status: 204 });
       expect(body.acquisition).toBe(acquisition);
       if (body.op === "history") {
+        expect(body.creation_ids).toBe(n === 2 ? true : undefined);
         if (withdrawn) return new Response(null, { status: 403 });
         const { owner, persona, tenant, channel, catalog } = grant;
         return Response.json({
@@ -766,6 +788,7 @@ it("resumes a retained session and posting decision without a second attach or o
         ...(advertised && {
           device_conversations: "inline-v1",
           device_owner_history: "page-v1",
+          device_history_creation_ids: true,
         }),
       });
     const proof = new Headers(init?.headers).get("dpop")!;
@@ -786,6 +809,7 @@ it("resumes a retained session and posting decision without a second attach or o
       expect(String(input)).toBe(issuer + "/auth/oauth/read-session");
       expect(body).toEqual({
         op: "history",
+        creation_ids: true,
         role: "owner",
         session,
         acquisition,
@@ -1036,4 +1060,88 @@ it("resumes a retained session and posting decision without a second attach or o
     await reader.dispose();
   }
   expect(vault.setPassword).not.toHaveBeenCalled();
+});
+
+it("only an explicit new pairing can replace expired consent, after matching owner approval", async () => {
+  const target = { ...config, owner: id(3), persona: id(4) };
+  const grant = {
+    issuer, owner: target.owner, persona: target.persona, handle: target.handle,
+    tenant: target.tenant, catalog: target.catalog, channel: target.channel,
+    topic: 1, access: "read", grant: id(5), revision: 3, expires: Date.now() - 5000,
+  };
+  const expired = JSON.stringify({ grant, key: "old-key", refresh: "r".repeat(48) });
+  let stored = expired;
+  const vault = {
+    exclusive, getPassword: async () => stored,
+    setPassword: vi.fn(async (value: string) => { stored = value; }),
+  };
+  const signal = new AbortController().signal;
+  const display = vi.fn();
+  const next = { ...grant, grant: id(6), expires: Date.now() + 29 * 86400000 };
+  let approved = false;
+  const transport: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/.well-known/oauth-authorization-server")
+      return Response.json({ ...metadata, device_consent: "days-v1", device_decision: "event-v1" });
+    if (path === "/auth/oauth/device")
+      return Response.json({
+        user_code: "ABCDEF12", verification_uri: issuer + "/chat/helsinki.html",
+        device_code: "test-device", expires_in: 60, interval: 1,
+      });
+    expect((init?.body as URLSearchParams).has("refresh_token")).toBe(false);
+    expect(stored).toBe(expired);
+    if (!approved) return Response.json({ error: "access_denied" }, { status: 400 });
+    return Response.json({
+      access_token: "new-access", token_type: "DPoP", scope: "stream.read",
+      expires_in: 240, refresh_token: "n".repeat(48), grant: next,
+    });
+  };
+  await expect(deviceLogin(target, vault, signal, undefined, transport))
+    .rejects.toMatchObject({ reason: "grant_expired" });
+  await expect(deviceLogin(target, vault, signal, display, transport, true))
+    .rejects.toMatchObject({ reason: "grant_expired" });
+  await expect(deviceLogin({ ...target, owner: id(7) }, vault, signal, display, transport))
+    .rejects.toThrow();
+  expect(display).not.toHaveBeenCalled();
+  await expect(deviceLogin(target, vault, signal, display, transport)).rejects.toThrow();
+  expect(display).toHaveBeenCalledOnce();
+  expect(vault.setPassword).not.toHaveBeenCalled();
+  approved = true;
+  await deviceLogin(target, vault, signal, display, transport);
+  expect(vault.setPassword).toHaveBeenCalledOnce();
+  expect(JSON.parse(stored).grant).toEqual(next);
+  expect(JSON.parse(stored).key).not.toBe("old-key");
+  await expect(deviceLogin(target, vault, signal, display, transport))
+    .rejects.toThrow("Profile already paired");
+  expect(display).toHaveBeenCalledTimes(2);
+});
+
+it.each([1,100,1000])("shares only public discovery across %i simultaneous logins", async count=>{
+  const vault={exclusive,getPassword:vi.fn(async()=>null),setPassword:vi.fn()};
+  const transport=vi.fn<typeof fetch>(async()=>Response.json(metadata));
+  const controls=Array.from({length:count},()=>new AbortController());
+  const attempts=controls.map((c,i)=>deviceLogin({...config,tenant:i+1},vault,c.signal,undefined,transport));
+  if(count>1)controls[0].abort();
+  const results=await Promise.allSettled(attempts);
+  expect(transport).toHaveBeenCalledOnce();
+  expect(vault.getPassword).toHaveBeenCalledTimes(count===1?1:count-1);
+  if(count>1)expect(results[0]).toMatchObject({status:"rejected",reason:{name:"AbortError"}});
+  expect(results.at(-1)).toMatchObject({status:"rejected",reason:{reason:"pairing_required"}});
+  await expect(deviceLogin(config,vault,new AbortController().signal,undefined,transport)).rejects.toMatchObject({reason:"pairing_required"});
+  expect(transport).toHaveBeenCalledTimes(2);
+});
+it("aborts discovery only when the last user disconnects and isolates transports",async()=>{
+ const vault={exclusive,getPassword:vi.fn(async()=>null),setPassword:vi.fn()};
+ const a=new AbortController(),b=new AbortController();
+ const transport=vi.fn<typeof fetch>((_,opts)=>new Promise((_,reject)=>{
+   opts!.signal!.addEventListener("abort",()=>reject(opts!.signal!.reason));
+ }));
+ const pending=Promise.allSettled([a,b].map(c=>deviceLogin(config,vault,c.signal,undefined,transport)));
+ await vi.waitFor(()=>expect(transport).toHaveBeenCalled());
+ await expect(deviceLogin(config,vault,new AbortController().signal,undefined,async()=>Response.json(metadata))).rejects.toMatchObject({reason:"pairing_required"});
+ a.abort();
+ expect(transport.mock.calls[0][1]?.signal?.aborted).toBe(false);
+ b.abort();
+ await pending;
+ expect(transport.mock.calls[0][1]?.signal?.aborted).toBe(true);
 });

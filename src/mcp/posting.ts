@@ -47,7 +47,7 @@ export function sessionPosting(
 ) {
   const request: string = savedRequest ?? randomUUID();
   let current: State | undefined;
-  let restore: "idle" | "uncertain" | "resolved" | "refused" = "idle";
+  let restore: "idle" | "uncertain" | "missing" | "resolved" | "refused" = "idle";
   const live = () => !signal.aborted && Date.now() < leaseUntil();
   let confirmed = false;
   const allowed = () =>
@@ -73,7 +73,11 @@ export function sessionPosting(
     decisionDeadline: item.decisionDeadline,
     expires: item.expires,
   });
-  async function update(action: PostAction) {
+  type Decision = ReturnType<typeof visible> | {
+    status: "no_saved_approval";
+    reference?: never;
+  };
+  async function update(action: PostAction): Promise<Decision> {
     if (signal.aborted) return refuse();
     if (restore === "uncertain") {
       // Resume may already have linked the grant. Only a status lookup
@@ -107,6 +111,8 @@ export function sessionPosting(
         !["approved", "pending"].includes(visible(current).status))
     )
       return visible(current);
+    if (restore === "missing" && action === "status")
+      return { status: "no_saved_approval" };
     if (!current && action !== "request") return refuse();
     if (action === "cancel" && current?.status !== "pending") return refuse();
     return visible(await query(action));
@@ -115,9 +121,11 @@ export function sessionPosting(
     try {
       // Bound writers only need the owner's decision. The owner connection
       // enforces the grant and the decision together during setup.
+      // A lost request response must not be reported as a known absence.
+      if (action === "request" && restore === "missing") restore = "resolved";
       const raw = await invoke(session, request, action, signal);
       if (action === "resume" && missing.safeParse(raw).success) {
-        restore = "resolved";
+        restore = "missing";
         return refuse();
       }
       const parsed = response.safeParse(raw);

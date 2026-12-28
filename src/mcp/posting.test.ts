@@ -167,9 +167,17 @@ it("never prompts automatically if the saved scope is missing or expired", async
     until,
   );
   await gate.resume();
-  expect(invoke).toHaveBeenCalledOnce();
+  await expect(gate.control("status")).resolves.toStrictEqual({
+    status: "no_saved_approval",
+  });
   expect(gate.allowed()).toBe(false);
   expect(invoke).toHaveBeenCalledOnce();
+
+  // An inconclusive explicit request invalidates the prior absence.
+  invoke.mockRejectedValueOnce(Error("offline"));
+  await expect(gate.control("request")).rejects.toThrow();
+  await expect(gate.control("status")).rejects.toThrow();
+  expect(invoke).toHaveBeenCalledTimes(2);
 });
 
 it.each(["lost", "malformed"])(

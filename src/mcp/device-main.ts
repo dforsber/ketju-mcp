@@ -9,7 +9,7 @@ async function start() {
     console.log("Usage: ketju-mcp PROFILE.json [--show-code | --pair | --forget]\n       ketju-mcp --profiles NAME [NAME ...]");
     return;
   }
-  if (process.argv[2] === "--local-mcp-host") {
+  if (["--local-mcp-host", "--ketju-gateway"].includes(process.argv[2])) {
     return runLocalHost();
   }
   if (process.argv[2] === "--profiles") {

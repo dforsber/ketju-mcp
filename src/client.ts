@@ -57,7 +57,10 @@ type Factory = (
   options: SubscriptionOptions,
 ) => { run(): Promise<void>; close(): void };
 export class ChatClient {
-  widgetHistory(id: string) {
+  widgetHistory(id: string): {
+    widgetRows: TypedHistory["widgetRows"];
+    unavailableWidgetRoots?: ReadonlySet<string>;
+  } | undefined {
     const history = this.histories.get(id);
     return history instanceof TypedHistory ? history : undefined;
   }
@@ -740,6 +743,10 @@ export class ChatClient {
     };
   };
   getSnapshot = () => this.state;
+  hasReceivedCreation(channel: string, message: string, event: string, actor: string) {
+    const history = this.histories.get(channel);
+    return history instanceof TypedHistory && history.hasReceivedCreation(message, event, actor);
+  }
   hasMessageEvidence(channel: string, message: string) {
     const history = this.histories.get(channel);
     return history instanceof TypedHistory && history.hasMessageEvidence(message);

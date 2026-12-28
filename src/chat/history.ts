@@ -67,6 +67,11 @@ export class TypedHistory extends SnapshotHistory<
   isDeleted(id: string) {
     return this.active.isDeleted(id);
   }
+  hasReceivedCreation(message: string, event: string, actor: string) {
+    // The portable projection only proves creations retained in this view.
+    // A page containing the same message ID alone is insufficient.
+    return this.active.hasCreation(message, event, actor);
+  }
   hasMessageEvidence(id: string) {
     return this.active.hasMessageEvidence(id);
   }

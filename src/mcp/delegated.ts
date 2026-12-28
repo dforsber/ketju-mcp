@@ -35,6 +35,7 @@ import {
 } from "./channel-history";
 import { OwnerInbox } from "./owner-inbox";
 import { assignmentTools, type ClaimAuthority } from "./claims";
+import type { SendReceipts } from "./receipt-store";
 import { agentServer } from "./server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
@@ -121,6 +122,7 @@ export function openDelegatedReader(
   ) => import("boilstream-consumer/native").Http2Connection,
   signal: AbortSignal,
   connected?: McpServer,
+  receipts?: SendReceipts,
 ) {
   signal.throwIfAborted();
   validateDeployment(deployment);
@@ -238,6 +240,10 @@ export function openDelegatedReader(
     );
   if (conversations && !ownerWriter)
     ownerWriter = conversationAccess(conversations.owner);
+  // Only fully validated pages reach this hook. Local storage failure leaves
+  // receipts uncertain and does not prevent the agent from reading its page.
+  const observePage: import("./channel-history").ObservePage | undefined =
+    receipts && (page => receipts.confirmHistory(page.channel_id, page.messages).catch(() => {}));
   let privateInbox: OwnerInbox | undefined;
   const server = agentServer(
     client,
@@ -270,9 +276,11 @@ export function openDelegatedReader(
         reader,
         () => valid() && conversations?.owner() === owner,
         (id) => client.hasMessageEvidence(channel, id),
+        observePage,
       );
       return privateInbox;
     },
+    receipts,
     channel => conversations?.owner()?.channel === channel
       ? (producer.ownerSend ? ownerWriter : undefined)
       : channel === grant.channel ? primaryWriter : undefined,
@@ -289,6 +297,7 @@ export function openDelegatedReader(
       ownerWriter,
       channel=>client.getSnapshot().channels[channel]?.messages ?? [],
       typingEnabled,
+      receipts,
     );
   if (!grant.audience && (authority.history || authority.ownerHistory))
     attachHistory(
@@ -302,6 +311,7 @@ export function openDelegatedReader(
         privateInbox?.channel === channel
           ? privateInbox.page(before)
           : undefined,
+      observePage,
     );
   if (!grant.audience && authority.claims)
     assignmentTools(

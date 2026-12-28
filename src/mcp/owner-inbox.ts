@@ -1,6 +1,6 @@
 import { isoMicroseconds } from "../chat/conversation";
 import type { Message } from "../model";
-import type { Before, OwnerReader } from "./channel-history";
+import type { Before, ObservePage, OwnerReader } from "./channel-history";
 
 // A V3 cursor only identifies a batch on one live connection. Across
 // admissions use an exact message ID as a search anchor, never as authority.
@@ -27,6 +27,7 @@ export class OwnerInbox {
     private reader: OwnerReader,
     private active: () => boolean,
     private observed: (id: string) => boolean,
+    private observePage?: ObservePage,
   ) {
     this.saved = reader.last;
   }
@@ -55,10 +56,14 @@ export class OwnerInbox {
     }
     const promise = this.reader
       .page(before, this.life.signal)
-      .then((data) => {
+      .then(async (data) => {
         this.check();
         if (data.channel_id !== this.channel)
           throw Error("Private history changed");
+        if (this.observePage) {
+          await this.observePage(data);
+          this.check();
+        }
         // Only a contiguous manual continuation may close a gap that
         // exceeded the automatic budget. Random access is not progress.
         if (

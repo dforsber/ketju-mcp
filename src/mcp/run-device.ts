@@ -1,3 +1,4 @@
+import { localReceipts } from "./receipt-store";
 import { selectionHint } from "./profile-store";
 import { localReference } from "./original";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -42,12 +43,13 @@ export async function runDevice(
         new Set(profiles.map((c) => c.profile)).size !== profiles.length))
   )
     throw Error("Invalid profile selection");
+  // The chosen gateway advertises its native reader during negotiation.
+  if (!mode && !socket) return forwardStdio(profiles);
   for (const config of profiles)
     if ((config.originals || config.history) && !localReference())
       throw Error(
         "History and original recovery require the private native build",
       );
-  if (!mode && !socket) return forwardStdio(profiles);
   const control = new AbortController();
   const stop = () => control.abort();
   if (mode && (!process.stdin.isTTY || !process.stdout.isTTY))
@@ -90,12 +92,14 @@ export async function runDevice(
         image.addData(code);
         image.make();
         console.log(image.createASCII(1, 4));
-        console.log(verification + " · Profile → Agents → Pair a machine");
+        if (!config.audience)
+          console.log("May also include owner DM replies, DM history and additional workspace readers. Check the approval details.");
+        console.log(verification + " · Agents → Connect an agent → Review code");
         console.log(
           config.profile +
             " · " +
             config.handle +
-            " · read only · key " +
+            " · channel reads · key " +
             fingerprint,
         );
         console.log(
@@ -136,6 +140,7 @@ export async function runDevice(
         config.computer?.profile ?? config.profile,
         undefined,
         config.profile,
+        config.computer?.pairing,
       );
       const show =
         pending &&
@@ -172,6 +177,7 @@ export async function runDevice(
           pool.connection,
           control.signal,
           server,
+          localReceipts.scope(session.grant),
         );
         if (reader.valid())
           void hint?.save(config.profile).catch(() => undefined);

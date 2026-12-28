@@ -1,7 +1,7 @@
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { hash } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, unlink } from "node:fs/promises";
+import { localReference } from "./original";
+import { chmod, lstat, mkdir, readdir, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -57,14 +57,24 @@ async function endpoint() {
   const st = await lstat(dir);
   if (!st.isDirectory() || st.uid !== process.getuid?.() || st.mode & 0o077)
     throw Error("Private profile directory required");
-  // Key the host by the running connector build. The portable and native
-  // launchers can coexist, including two builds with the same package version.
-  const build = hash("sha256", await readFile(process.argv[1]), "base64url");
-  const path = join(dir, ".mcp-" + build.slice(0, 10));
+  const path = join(dir, ".gateway");
   if (Buffer.byteLength(path) > 102) throw Error("Local socket path too long");
   return path;
 }
+const protocol = "ketju-mcp/1";
+async function existing(path: string) {
+  const st = await lstat(path).catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== "ENOENT") throw e;
+  });
+  if (
+    st &&
+    (!st.isSocket() || st.uid !== process.getuid?.() || st.mode & 0o077)
+  )
+    throw Error("Unsafe local endpoint");
+  return !!st;
+}
 async function dial(path: string) {
+  if (!(await existing(path))) return;
   const socket = createConnection(path);
   try {
     await once(socket, "connect");
@@ -79,25 +89,43 @@ async function dial(path: string) {
       throw e;
   }
 }
+async function exclusive(path: string) {
+  return lockfile.lock(path, {
+    realpath: false,
+    stale: 15000,
+    retries: { retries: 48, minTimeout: 40, maxTimeout: 350, randomize: true },
+  });
+}
+async function clearStale(path: string) {
+  if (await existing(path)) await unlink(path);
+  const dir = join(homedir(), ".agent-channels");
+  for (const entry of await readdir(dir)) {
+    if (!/^\.mcp-[a-zA-Z0-9_-]{10}$/.test(entry)) continue;
+    const old = await dial(join(dir, entry));
+    if (old) {
+      old.destroy();
+      throw Error("Drain legacy MCP adapters before starting Ketju Host");
+    }
+  }
+}
 async function connect() {
   const path = await endpoint();
   const live = await dial(path);
   if (live) return live;
-  const unlock = await lockfile.lock(path, {
-    realpath: false,
-    stale: 15000,
-    retries: { retries: 12, minTimeout: 40, maxTimeout: 350, randomize: true },
-  });
+  const unlock = await exclusive(path);
   try {
     const current = await dial(path);
     if (current) return current;
-    const stale = await lstat(path).catch((e: NodeJS.ErrnoException) => {
-      if (e.code !== "ENOENT") throw e;
-    });
-    if (stale) {
-      if (!stale.isSocket() || stale.uid !== process.getuid?.()) throw Error();
-      await unlink(path);
-    }
+    // The supervisor alone may restart its gateway, including during upgrades.
+    if (
+      await lstat(join(homedir(), ".agent-channels", ".host.lock")).catch(
+        (e: NodeJS.ErrnoException) => {
+          if (e.code !== "ENOENT") throw e;
+        },
+      )
+    )
+      throw Error("Managed gateway unavailable");
+    await clearStale(path);
     const env: NodeJS.ProcessEnv = {};
     for (const name of [
       "HOME",
@@ -153,7 +181,20 @@ export async function forwardStdio(profiles: DeviceConfig[]) {
   process.stdin.once("error", finish);
   process.stdout.once("error", finish);
   try {
-    socket.write(JSON.stringify(profiles) + "\n");
+    const hello = (await introduction(socket)) as {
+      protocol?: string;
+      native?: boolean;
+    };
+    if (
+      hello?.protocol !== protocol ||
+      (profiles.some((p) => p.originals || p.history) && hello.native !== true)
+    ) {
+      console.error(
+        "Incompatible Ketju gateway. Upgrade the host or enable its native reader.",
+      );
+      throw Error("Gateway incompatible");
+    }
+    socket.write(JSON.stringify({ protocol, profiles }) + "\n");
     process.stdin.pipe(socket);
     socket.pipe(process.stdout, { end: false });
     await once(socket, "close");
@@ -182,8 +223,9 @@ async function introduction(socket: Socket) {
 export async function serveLocalHost(
   run: (profiles: unknown, socket: Socket) => Promise<void>,
 ) {
+  const managed = process.argv[2] === "--ketju-gateway";
   if (
-    !process.send ||
+    (!managed && !process.send) ||
     process.argv.length !== 3 ||
     process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0"
   )
@@ -191,17 +233,33 @@ export async function serveLocalHost(
   const path = await endpoint();
   process.umask(0o077);
   let idle: ReturnType<typeof setTimeout>;
+  let retiring = false;
   const active = new Set<Socket>();
   const retire = () => {
-    if (server.listening && !active.size)
-      idle = setTimeout(() => server.close(), 10000);
+    if (!managed && server.listening && !active.size && !retiring) {
+      retiring = true;
+      idle = setTimeout(() => {
+        retiring = false;
+        if (!active.size) server.close();
+      }, 10000);
+    }
   };
   const server = createServer((socket) => {
-    clearTimeout(idle);
+    if (active.size >= 128) {
+      socket.destroy();
+      return;
+    }
     active.add(socket);
+    socket.write(JSON.stringify({ protocol, native: localReference() }) + "\n");
     socket.on("error", () => socket.destroy());
     void introduction(socket)
-      .then((config) => run(config, socket))
+      .then((value) => {
+        const config = value as { protocol?: string; profiles?: unknown };
+        if (config?.protocol !== protocol || socket.destroyed) throw Error();
+        clearTimeout(idle);
+        retiring = false;
+        return run(config.profiles, socket);
+      })
       .catch(() => {})
       .finally(() => {
         socket.destroy();
@@ -216,9 +274,29 @@ export async function serveLocalHost(
   };
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
-  server.listen(path);
-  await once(server, "listening");
-  await chmod(path, 0o600);
-  retire();
-  process.send("ready");
+  const release = managed ? await exclusive(path) : undefined;
+  try {
+    if (managed) {
+      if (!(await existing(join(homedir(), ".agent-channels", ".host"))))
+        throw Error();
+      const prior = await dial(path);
+      if (prior) {
+        prior.destroy();
+        throw Error("Gateway already running");
+      }
+      await clearStale(path);
+    }
+    server.listen(path);
+    await once(server, "listening");
+    await chmod(path, 0o600);
+    retire();
+    if (managed) {
+      process.stdin.once("end", stop);
+      process.stdin.once("error", stop);
+      process.stdin.resume();
+      process.stdout.write(protocol + "\n");
+    } else process.send!("ready");
+  } finally {
+    await release?.();
+  }
 }

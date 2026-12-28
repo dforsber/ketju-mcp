@@ -113,3 +113,37 @@ it("distinguishes a setup refusal before writing from an ambiguous HTTP result a
   expect(await add(id(3), "after")).toEqual(result);
   expect(submit).toHaveBeenCalledTimes(3);
 });
+
+it("reports the exact event for every item in an uncertain batch", async () => {
+  const { submit, box } = fixture();
+  submit.mockRejectedValueOnce(new BoundWriteFailure("http", 503));
+  const result = await box.enqueue(
+    id(3),
+    {},
+    [{ request_id: "a" }, { request_id: "b" }],
+    new AbortController().signal,
+    () =>
+      eventDraft({
+        workspace_id: id(1),
+        channel_id: id(3),
+        actor_id: id(2),
+        message_id: crypto.randomUUID(),
+        event_id: crypto.randomUUID(),
+        event_type: "message.created",
+        logical_clock: 1n,
+        occurred_at: 10n,
+        body: "hello",
+        body_format: "plain",
+      }),
+  );
+  const events = submit.mock.calls[0][2];
+  expect(result.map((r) => r.event_id)).toEqual(events.map((e) => e.event_id));
+  expect(result).toMatchObject(
+    events.map((e) => ({
+      event_id: e.event_id,
+      message_id: e.message_id,
+      batch_request_id: events[0].event_id,
+      status: "unconfirmed",
+    })),
+  );
+});

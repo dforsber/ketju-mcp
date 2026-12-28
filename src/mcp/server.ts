@@ -22,7 +22,8 @@ import { attachSpell } from "../chat/spells";
 import { effectFields } from "./message-effect";
 import { prepareThemeTool } from "./theme";
 import { mentionsFor } from "../chat/mentions";
-import { batchLimit, Outbox, Refused } from "./outbox";
+import type { SendReceipts } from "./receipt-store";
+import { batchLimit, Outbox, Refused, type Receipt } from "./outbox";
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -48,6 +49,13 @@ const read = z.strictObject({
   include_self: z.boolean().default(false),
   wait_ms: z.number().int().min(0).max(20000).default(0),
 });
+const receiptQuery = z
+  .strictObject({
+    channel_id: id,
+    request_id: label.optional(),
+    after_request_id: label.optional(),
+  })
+  .refine((v) => !(v.request_id && v.after_request_id));
 const message = z.strictObject({
   media_session: mediaSchema.optional().describe("Opt-in playback. Use body as title. Revision 1 opens a paused or playing playlist. Reply directly to your root with the complete unchanged playlist, next revision, zero-based index and position in seconds to play, pause, skip or end."),
   request_id: label,
@@ -276,6 +284,7 @@ type ReaderHandlers = {
   suggest: (input:z.infer<typeof proposal>, signal:AbortSignal) => ReturnType<typeof guarded>;
   layout: (id: string) => ReturnType<typeof guarded>;
   artifacts?:ReturnType<typeof artifactHandler>;
+  receipts?: (args:z.infer<typeof receiptQuery>) => ReturnType<typeof guarded>;
   widgetStates?: (channel:string)=>ReturnType<typeof widgetBoards>;
   writeWidget?: (channel:string, requestId:string, body:string, parent:string | undefined, signal:AbortSignal)=>ReturnType<typeof guarded>;
   ownedWidget?: (channel:string, root:string)=>boolean;
@@ -343,6 +352,16 @@ export function prepareReaderTools(server: McpServer, writable = true) {
     },
     (input, extra) => slot.current?.read(input, extra) ?? idle(),
   );
+  server.registerTool(
+    "get_send_receipts",
+    {
+      description:
+        "Check one local send by request_id, or list outstanding sends in this approved conversation. Follow next_after_request_id to continue. An exact creation echo can confirm delivery. An absent local receipt leaves delivery unknown. Looking it up never sends a message.",
+      inputSchema: receiptQuery,
+      annotations: { readOnlyHint: true },
+    },
+    (args) => slot.current?.receipts?.(args) ?? idle(),
+  );
   prepareThemeTool(server);
   readerSlots.set(server, slot);
   return slot;
@@ -364,6 +383,7 @@ export function agentServer(
   connected?: McpServer,
   conversations?: Conversations,
   openOwnerInbox?: (channel: string) => OwnerInbox | undefined,
+  receipts?: SendReceipts,
   assetWriter?: (channel: string) => import("./bound-access").BoundAccess | undefined,
 ) {
   const readOnly = mode === "delegated-read";
@@ -469,7 +489,7 @@ export function agentServer(
     if (inboxes.get(key) !== generation)
       throw new Refused("Conversation changed.");
     return transport.sendEvents(view.channel, events, signal);
-  });
+  }, batchLimit, receipts);
   const previousClose = server.server.onclose;
   server.server.onclose = () => {
     readers.current = undefined;
@@ -529,6 +549,7 @@ export function agentServer(
             id: v.channel.id,
             name: v.channel.name,
             kind: v.channel.kind,
+            visibility: v.channel.kind === "direct" ? "private" : v.channel.visibility ?? "public",
             ready: inboxes.has(v.channel.id),
             ...(readerFailure(v) && { reader_error: readerFailure(v) }),
             ...(conversations && {
@@ -623,7 +644,7 @@ export function agentServer(
     key: string,
     messages: readonly z.infer<typeof message>[],
     signal: AbortSignal,
-    artifact?: import("../chat/schema").Attachment,
+    artifact?: Attachment,
   ) => {
     const generation = inboxes.get(key);
     if (!generation) throw new Refused("Conversation unavailable.");
@@ -650,7 +671,7 @@ export function agentServer(
     const view = writable(key);
     if (typeof mode === "object" && mode.repliesOnly?.() && messages.some(m => !m.reply_to || m.image_id))
       throw new Refused("This assignment requires a text reply to a message in this channel.");
-    return outbox.enqueue(key, generation, messages, signal, (input) => {
+    const outcomes = await outbox.enqueue(key, generation, messages, signal, (input) => {
       // Explicit recipients must already be visible in this conversation.
       const explicit = input.mention_ids ?? [];
       if (explicit.some(id => !view.channel.members?.includes(id) &&
@@ -722,12 +743,64 @@ export function agentServer(
         thread_root_id: parent ? parent.source?.thread_root_id || parent.reply_to || parent.message_id : null,
       });
     });
+    if (!valid() || !readable(key) || inboxes.get(key) !== generation)
+      throw new Refused("Conversation changed. Check the saved receipt after reconnecting.");
+    return outcomes;
   };
+  if (receipts) {
+    readers.current.receipts = ({ channel_id, request_id, after_request_id }) =>
+      guarded(async () => {
+        const generation = inboxes.get(channel_id);
+        const check = () => {
+          if (!generation || generation !== inboxes.get(channel_id))
+            throw new Refused("Conversation unavailable.");
+          current(channel_id);
+        };
+        check();
+        const found = await receipts.read(
+          channel_id,
+          request_id,
+          after_request_id,
+        );
+        check();
+        const confirmed: Receipt[] = [];
+        const page = found.slice(0, 32).map((receipt) => {
+          const { request_id, message_id, event_id, batch_request_id } = receipt;
+          if (
+            receipt.status !== "unconfirmed" ||
+            !client.hasReceivedCreation(channel_id, message_id, event_id, actor)
+          )
+            return receipt;
+          const accepted: Receipt = {
+            request_id,
+            message_id,
+            event_id,
+            batch_request_id,
+            status: "accepted",
+            confirmed_by: "received_creation",
+          };
+          confirmed.push(accepted);
+          return accepted;
+        });
+        if (confirmed.length) {
+          await receipts.finish(channel_id, confirmed);
+          check();
+        }
+        return {
+          receipts: page,
+          ...(found.length > page.length && {
+            next_after_request_id: page[page.length - 1].request_id,
+          }),
+        };
+      });
+  }
   const widgetStates = (channel: string) => {
     const view = current(channel);
     const history = client.widgetHistory?.(channel);
+    const blocked = new Set(history?.unavailableWidgetRoots);
     const resident = inboxes.get(channel)?.owner?.merge(view.messages) ?? view.messages;
-    return widgetBoards(widgetRows(view.channel, actor, history?.widgetRows, resident), channel, true);
+    return widgetBoards(widgetRows(view.channel, actor, history?.widgetRows, resident), channel, true)
+      .filter(b => !blocked.has(b.root.message_id));
   };
   readers.current.artifacts = artifactHandler(actor, current, (key, request) => {
     const owner = conversations?.owner();
@@ -823,7 +896,7 @@ export function prepareBatchTools(server: McpServer) {
     "send_messages",
     {
       description:
-        "Send 1–16 messages or replies to existing posts in one conversation. For one message use a one-item messages array. Give each message a unique request_id. For shared listening or viewing send a single media_session with direct public HTTPS audio/video, YouTube or Vimeo links. No tokens or tracking parameters. Receipts match input order. Check unconfirmed messages before any new send.",
+        "Send 1–16 messages or replies to existing posts in one conversation. For one message use a one-item messages array. Give each message a unique request_id. For shared listening or viewing send a single media_session with direct public HTTPS audio/video, YouTube or Vimeo links. No tokens or tracking parameters. Receipts match input order. Use get_send_receipts after disconnect or restart to check an unconfirmed outcome.",
       inputSchema: send,
       annotations: { readOnlyHint: false, destructiveHint: false },
     },

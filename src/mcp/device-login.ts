@@ -1,5 +1,6 @@
 import { machineFetch } from "./tls";
 import { retryAdmission } from "./admission-retry";
+import { assignmentCredential, registrationGrant } from "../machines/registration";
 import { TemporaryCredentialError } from "boilstream-consumer";
 import lockfile from "proper-lockfile";
 import { mkdir } from "node:fs/promises";
@@ -46,6 +47,7 @@ const saved = z.strictObject({
   refresh: z.string().min(32).max(2048),
   key: z.string().max(1024),
 });
+const assigned = saved.extend({ grant: z.union([readGrant, registrationGrant]) });
 export type Vault = {
   exclusive<T>(run: () => Promise<T>): Promise<T>;
   getPassword(): Promise<string | null>;
@@ -53,7 +55,7 @@ export type Vault = {
   clearDisplay?(): Promise<void>;
   sessions?: SessionStore;
 };
-export function deviceVault(name: string, home = homedir(), lockName = name) {
+export function deviceVault(name: string, home = homedir(), lockName = name, pairing?: string) {
   const profile = identity.parse(name);
   // Additional profiles only read the immutable computer credential. Their
   // network operations must not queue behind another agent's profile lock.
@@ -124,7 +126,15 @@ export function deviceVault(name: string, home = homedir(), lockName = name) {
     async clearDisplay() {
       await (await entry("pending")).deleteCredential();
     },
-    getPassword: async () => (await entry()).getPassword(),
+    getPassword: async () => {
+      if (pairing && process.platform === "linux") {
+        const { AsyncEntry } = await import("@napi-rs/keyring");
+        const credential = await assignmentCredential(pairing, profile, (service, account) =>
+          new AsyncEntry(service, account, { linux: { store: "secret-service" } }).getPassword());
+        if (credential !== null) return credential;
+      }
+      return (await entry()).getPassword();
+    },
     setPassword: async (value: string) => (await entry()).setPassword(value),
     sessions: {
       read: async (slot: number) =>
@@ -169,13 +179,7 @@ function binding(c: DeviceConfig) {
 function refuse(): never {
   throw Error("Delegated access unavailable");
 }
-function verifyTarget(
-  config: DeviceConfig,
-  value: unknown,
-  remembered: boolean,
-) {
-  const grant = readGrant.parse(value);
-  if (grant.expires <= Date.now()) throw new SessionFailure("grant_expired",undefined,"credential");
+function verifyScope(config: DeviceConfig, grant: ReadGrant) {
   if (
     grant.issuer !== issuer ||
     (config.computer && grant.grant !== config.computer.grant) ||
@@ -185,10 +189,20 @@ function verifyTarget(
     grant.handle !== config.handle ||
     grant.tenant !== config.tenant ||
     grant.catalog !== config.catalog ||
-    grant.channel !== config.channel ||
-    grant.expires > Date.now() + (remembered ? 30 : 7) * 86400000
+    grant.channel !== config.channel
   )
-    throw new SessionFailure("scope_mismatch",undefined,"credential");
+    throw new SessionFailure("scope_mismatch", undefined, "credential");
+}
+function verifyTarget(
+  config: DeviceConfig,
+  value: unknown,
+  remembered: boolean,
+) {
+  const grant = readGrant.parse(value);
+  if (grant.expires <= Date.now()) throw new SessionFailure("grant_expired",undefined,"credential");
+  verifyScope(config, grant);
+  if (grant.expires > Date.now() + (remembered ? 30 : 7) * 86400000)
+    throw new SessionFailure("scope_mismatch", undefined, "credential");
   return grant;
 }
 
@@ -228,6 +242,47 @@ function lostOrThrow(error: unknown): never {
   )
     throw new LostResponse("Session response unavailable");
   throw error;
+}
+
+// One fixed public issuer. Share only concurrent metadata reads (including
+// their retry delay). Never share a login, token, or caller's cancellation.
+type Discovery = {
+  life: AbortController;
+  reading: Promise<oauth.AuthorizationServer>;
+  users: number;
+};
+const discoveries = new WeakMap<typeof fetch, Discovery>();
+async function discover(
+  transport: typeof fetch,
+  signal: AbortSignal,
+  load: (signal: AbortSignal) => Promise<oauth.AuthorizationServer>,
+) {
+  signal.throwIfAborted();
+  let entry = discoveries.get(transport);
+  if (!entry) {
+    const life = new AbortController();
+    const reading = load(life.signal).finally(() => {
+      if (discoveries.get(transport)?.life === life) discoveries.delete(transport);
+    });
+    entry = { life, reading, users: 0 };
+    discoveries.set(transport, entry);
+  }
+  entry.users++;
+  let cancel: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+  });
+  try {
+    return await Promise.race([entry.reading, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", cancel!);
+    if (!--entry.users && discoveries.get(transport) === entry) {
+      discoveries.delete(transport);
+      entry.life.abort();
+    }
+  }
 }
 
 export async function deviceLogin(
@@ -283,22 +338,24 @@ export async function deviceLogin(
     [oauth.customFetch]: pinnedFetch,
     signal: AbortSignal.any([life, AbortSignal.timeout(timeout)]),
   });
-  const discovery = await retryAdmission(async () => {
-    const response = await oauth.discoveryRequest(new URL(issuer), {
-      ...options(), algorithm: "oauth2",
-    }).catch((e) => {
-      signal.throwIfAborted();
-      if (e instanceof TypeError || e?.name === "TimeoutError")
-        throw new SessionFailure(e.name === "TimeoutError" ? "request_timeout" : "transport_unavailable", undefined, "discovery");
-      throw e;
-    });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new SessionFailure(admissionReason(response.status),response.status,"discovery");
-    }
-    return response;
-  },signal);
-  const as = await oauth.processDiscoveryResponse(new URL(issuer), discovery);
+  const as = await discover(transport, signal, async (shared) => {
+    const discovery = await retryAdmission(async () => {
+      const response = await oauth.discoveryRequest(new URL(issuer), {
+        ...options(shared), algorithm: "oauth2",
+      }).catch((e) => {
+        shared.throwIfAborted();
+        if (e instanceof TypeError || e?.name === "TimeoutError")
+          throw new SessionFailure(e.name === "TimeoutError" ? "request_timeout" : "transport_unavailable", undefined, "discovery");
+        throw e;
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new SessionFailure(admissionReason(response.status),response.status,"discovery");
+      }
+      return response;
+    }, shared);
+    return oauth.processDiscoveryResponse(new URL(issuer), discovery);
+  });
   if (as.device_room_policies !== "assignment-v1" && !legacyMachineChannel.safeParse(config.channel).success)
     throw new PairingRejected("channel");
   if (
@@ -315,16 +372,24 @@ export async function deviceLogin(
   return vault.exclusive(async () => {
     signal.throwIfAborted();
     const stored = await vault.getPassword();
-    if (display && stored !== null && !resumeOrPair)
-      throw Error("Profile already paired");
     if (!display && stored === null) throw new SessionFailure("pairing_required", undefined, "credential");
-    const prior = stored === null ? undefined : saved.parse(JSON.parse(stored));
+    const schema = config.computer ? assigned : saved;
+    let prior = stored === null ? undefined : schema.parse(JSON.parse(stored));
+    if (display && prior && !resumeOrPair) {
+      // Only operator --pair can replace an expired, matching original pairing.
+      // Keep the Keychain entry intact until accept() validates the new grant.
+      if (config.computer || !config.owner || !config.persona || prior.grant.expires > Date.now())
+        throw Error("Profile already paired");
+      verifyScope(config, readGrant.parse(prior.grant));
+      prior = undefined;
+    }
     // A selected computer authenticates with its original key. A missing
     // pairing must never start another code flow or overwrite the host key.
     const computer = config.computer;
     if (
       computer &&
       (!prior ||
+        computer.grant === computer.pairing ||
         prior.grant.issuer !== issuer ||
         prior.grant.grant !== computer.pairing ||
         prior.grant.owner !== config.owner ||
@@ -335,7 +400,7 @@ export async function deviceLogin(
       refuse();
     let grant =
       prior && !computer
-        ? verifyTarget(config, prior.grant, remembered)
+        ? verifyTarget(config, readGrant.parse(prior.grant), remembered)
         : undefined;
     const key =
       prior?.key ??
@@ -561,7 +626,7 @@ export async function deviceLogin(
           if (Date.now() + 5000 < until) return;
           const raw = await vault.getPassword();
           if (raw === null) return refuse();
-          const current = saved.parse(JSON.parse(raw));
+          const current = schema.parse(JSON.parse(raw));
           if (
             current.key !== key ||
             JSON.stringify(computer ? prior?.grant : grant) !==
@@ -725,17 +790,18 @@ export async function deviceLogin(
         ? async (session, action, life) =>
             request({ op: "claims", session, acquisition, action }, life)
         : undefined;
+    const historyFields = as.device_history_creation_ids === true ? { creation_ids: true } : {};
     const history: import("./channel-history").HistoryAuthority | undefined =
       config.history === "on-request" && as.device_history === "page-v1"
         ? async (session, before, life) =>
-            request({ op: "history", session, acquisition, before }, life)
+            request({ op: "history", session, acquisition, before, ...historyFields }, life)
         : undefined;
     const ownerHistory: import("./channel-history").OwnerHistory | undefined =
       conversations && localReference() && as.device_owner_history === "page-v1"
         ? {
             authorize: (session, before, life) =>
               request(
-                { op: "history", role: "owner", session, acquisition, before },
+                { op: "history", role: "owner", session, acquisition, before, ...historyFields },
                 life,
               ),
             last: (channel, topic) => cache?.lastOwnerMessage(channel, topic),

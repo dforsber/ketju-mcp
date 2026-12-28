@@ -113,6 +113,14 @@ export class TypedConversation {
   isDeleted(messageId: string) {
     return this.messages.get(messageId)?.deleted === true;
   }
+  hasCreation(message: string, event: string, actor: string) {
+    const created = this.projections.get(message)?.projection.created;
+    return (
+      created?.event_type === "message.created" &&
+      created.event_id === event &&
+      created.actor_id === actor
+    );
+  }
   hasMessageEvidence(messageId: string) {
     return this.messages.has(messageId);
   }

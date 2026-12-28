@@ -14,6 +14,7 @@ import { agentLabel } from "../chat/agent";
 import { encodeChatEvents } from "../chat/codec";
 import { eventDraft, type AttributeValue } from "../chat/schema";
 import type { ReadGrant } from "./delegated";
+import type { SendReceipts } from "./receipt-store";
 import { Outbox } from "./outbox";
 
 const input = z.strictObject({
@@ -78,7 +79,7 @@ export function prepareOwnerMessage(server: McpServer) {
     "send_owner_dm",
     {
       description:
-        "Send one private message to this approved agent's owner only. No public fallback. Requires an attached agent and server support. Pass the originating thread_root for a threaded reply. Use a unique request_id. Never replay an unconfirmed send. To check for an echo, use read_messages on the owner conversation with include_self true and match id to receipt.message_id.",
+        "Send one private message to this approved agent's owner only. No public fallback. Requires an attached agent and server support. Pass the originating thread_root for a threaded reply. Use a unique request_id. Check an uncertain send after restart with get_send_receipts on the owner conversation.",
       inputSchema: input,
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
@@ -128,6 +129,7 @@ export function attachOwnerMessage(
   writer: import("./bound-access").BoundAccess,
   rows: (channel: string) => readonly Message[],
   typingEnabled = false,
+  receipts?: SendReceipts,
 ) {
   const slot = prepareOwnerMessage(server);
   if (typingEnabled) typingTool(server).owner = (id) => {
@@ -175,39 +177,40 @@ export function attachOwnerMessage(
       uploading = false;
     }
   };
-  const outbox = new Outbox(async (_, _generation, events, signal) => {
-    await conversations.waitForDiscovery();
+  const outbox = new Outbox(async (channel, target, events, signal) => {
     if (!valid() || signal.aborted) return { reason: "session_unavailable" };
-    const target = conversations.owner();
-    if (!target) {
-      const status = conversations.status();
-      return {
-        reason:
-          status === "discovering" || status === "ready"
-            ? "session_unavailable"
-            : status,
-      };
-    }
-    if (events.some(e => e.channel_id && e.channel_id !== target.channel))
+    if (conversations.owner() !== target || events.some(e => e.channel_id !== channel))
       return { reason: "owner_pair_unavailable" };
     const active = () => valid() && conversations.owner() === target;
-    const encode = (channel: string) =>
-      encodeChatEvents(
-        events.map((e) => ({ ...e, channel_id: channel })),
-        { workspaceId: grant.catalog, channelId: channel },
-      );
     return writer.send({
         requestId: events[0].event_id,
-        bytes: encode(target.channel),
+        bytes: encodeChatEvents(events, { workspaceId: grant.catalog, channelId: channel }),
         rows: events.length,
         signal,
         active,
     });
-  }, 1); // Private sends are independent single-message calls.
+  }, 1, receipts); // Private sends are independent single-message calls.
   let stamp = 0n;
-  slot.send = (message, signal, artifact) => {
-    if (!valid()) throw Error();
-    if (message.widgetChannel && conversations.owner()?.channel !== message.widgetChannel)
+  slot.send = async (message, signal, artifact) => {
+    if (!valid() || signal.aborted) throw Error();
+    await conversations.waitForDiscovery();
+    if (!valid() || signal.aborted) throw Error();
+    const target = conversations.owner();
+    if (!target) {
+      const status = conversations.status();
+      const reason = status === "discovering" || status === "ready" ? "session_unavailable" : status;
+      const event_id = randomUUID();
+      return [{
+        status: "not_sent",
+        reason,
+        code: reason,
+        request_id: message.request_id,
+        message_id: randomUUID(),
+        event_id,
+        batch_request_id: event_id,
+      }];
+    }
+    if (message.widgetChannel && target.channel !== message.widgetChannel)
       throw Error("Owner conversation changed");
     const thread = message.thread_root ?? message.widgetParent;
     const channel = conversations.owner()?.channel;
@@ -215,9 +218,9 @@ export function attachOwnerMessage(
       row.channel_id === channel && !row.deleted &&
       (row.reply_to === message.thread_root || (!row.reply_to && row.message_id === message.thread_root)))))
       throw Error("Unknown thread in owner conversation");
-    return outbox.enqueue(
-      grant.owner,
-      grant,
+    const result = await outbox.enqueue(
+      target.channel,
+      target,
       [message],
       signal,
       ({ request_id }) => {
@@ -245,6 +248,7 @@ export function attachOwnerMessage(
           });
         return eventDraft({
           workspace_id: grant.catalog,
+          channel_id: target.channel,
           actor_id: grant.persona,
           message_id: randomUUID(),
           event_id: randomUUID(),
@@ -268,6 +272,8 @@ export function attachOwnerMessage(
         });
       },
     );
+    if (!valid() || conversations.owner() !== target) throw Error("Owner conversation changed");
+    return result;
   };
   life.addEventListener(
     "abort",

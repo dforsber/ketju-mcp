@@ -107,6 +107,7 @@ it("delivers a V3 event for the delegated actor and closes the stream on revocat
       "list_conversations",
       "read_app_layout",
       "read_messages",
+      "get_send_receipts",
       "create_channel_theme",
     ]);
     expect(source.calls.some((c) => c.path === "/stream/v3")).toBe(true);

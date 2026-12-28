@@ -295,3 +295,27 @@ it("rejects a primary proof, an unrelated sender and a stale private page", asyn
   await expect(reader.page(before, signal.signal)).rejects.toThrow();
   expect(auth.remember).not.toHaveBeenCalled();
 });
+
+it("accepts creation evidence only with its negotiated exact page projection", async () => {
+  const control = new AbortController();
+  const read = (creationIds: boolean, messages: unknown[]) =>
+    channelPage(
+      grant,
+      session,
+      before,
+      async () => ({
+        ...proof(),
+        page: { before, ...(creationIds && { creation_ids: true }) },
+      }),
+      control.signal,
+      grant.expires,
+      async () => ({ messages, next }),
+    );
+  const row = { ...message, creation_event_id: id(90) };
+  expect((await read(true, [row])).messages).toEqual([row]);
+  expect((await read(false, [message])).messages).toEqual([message]);
+  await expect(read(false, [row])).rejects.toThrow();
+  expect((await read(true, [message])).messages).toEqual([message]);
+  const legacy = await read(true, [{ ...row, creation_event_id: "malformed" }]);
+  expect(legacy.messages[0].creation_event_id).toBeUndefined();
+});
