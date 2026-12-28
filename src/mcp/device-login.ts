@@ -1,3 +1,4 @@
+import { machineFetch } from "./tls";
 import { retryAdmission } from "./admission-retry";
 import { TemporaryCredentialError } from "boilstream-consumer";
 import lockfile from "proper-lockfile";
@@ -234,7 +235,7 @@ export async function deviceLogin(
   vault: Vault,
   signal: AbortSignal,
   display?: (request: Challenge) => void,
-  transport: typeof fetch = fetch,
+  transport: typeof fetch = machineFetch,
   resumeOrPair = false,
 ) {
   if (!machineChannel.safeParse(config.channel).success)

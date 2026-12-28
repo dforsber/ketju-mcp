@@ -1,3 +1,4 @@
+import { machineFetch } from "./tls";
 // Signed storage credentials stay inside this adapter. Each control call and
 // the single object PUT are bound to the original owner conversation.
 import { maxBytes } from "../artifacts/protocol";
@@ -54,7 +55,7 @@ export async function uploadImage(
   control: Control,
   active: () => boolean,
   signal: AbortSignal,
-  put: typeof fetch = fetch,
+  put: typeof fetch = machineFetch,
 ): Promise<Attachment> {
   const bytes = Buffer.from(input.data, "base64");
   if (bytes.length > MAX || bytes.toString("base64") !== input.data)
@@ -64,7 +65,7 @@ export async function uploadImage(
 
 export async function uploadArtifact(
   bytes: Buffer, catalog: string, control: Control, active: () => boolean,
-  signal: AbortSignal, put: typeof fetch = fetch,
+  signal: AbortSignal, put: typeof fetch = machineFetch,
 ) {
   if (!bytes.length || bytes.length > maxBytes) throw Error("Invalid HTML size");
   return upload(bytes, "report.html", "text/html", catalog, control, active, signal, put);

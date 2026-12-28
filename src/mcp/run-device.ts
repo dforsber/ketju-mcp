@@ -148,7 +148,7 @@ export async function runDevice(
         vault,
         control.signal,
         show,
-        fetch,
+        undefined,
         !!pending,
       );
       control.signal.throwIfAborted();
